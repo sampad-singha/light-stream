@@ -1,0 +1,243 @@
+// Streaming Service schema (Task 2). Domain types mirror these enums; the repositories convert
+// between the two, so Prisma types never reach domain code (ADR 007).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ── Asset ────────────────────────────────────────────────────────────────────
+
+enum AssetType {
+  video
+  document
+  image
+  file
+
+  @@map("asset_type")
+}
+
+enum AssetStatus {
+  pending_upload
+  uploaded
+  queued
+  processing
+  ready
+  failed
+  expired
+  deleting
+  deleted
+
+  @@map("asset_status")
+}
+
+model Asset {
+  id             String      @id // ast_…
+  type           AssetType
+  status         AssetStatus
+  /// Optimistic concurrency: incremented on every status change.
+  version        Int
+  metadata       Json        @default("{}")
+  errorCode      String?     @map("error_code")
+  attached       Boolean     @default(false)
+  profileVersion Int?        @map("profile_version")
+  createdAt      DateTime    @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime    @map("updated_at") @db.Timestamptz(3)
+
+  uploadSession  UploadSession?
+  processingJobs ProcessingJob[]
+  outputs        AssetOutput[]
+  outboxEvents   OutboxEvent[]
+
+  // Reconcilers and GC look up assets by status and age.
+  @@index([status, updatedAt])
+  @@map("assets")
+}
+
+// ── Upload session ───────────────────────────────────────────────────────────
+
+enum UploadMode {
+  single
+  multipart
+
+  @@map("upload_mode")
+}
+
+enum UploadSessionState {
+  open
+  completed
+  expired
+  aborted
+
+  @@map("upload_session_state")
+}
+
+model UploadSession {
+  id                  String             @id // upl_…
+  assetId             String             @unique @map("asset_id")
+  mode                UploadMode
+  state               UploadSessionState
+  /// Storage object key the upload must land on. Never a provider URL.
+  objectKey           String             @unique @map("object_key")
+  expectedSizeBytes   BigInt             @map("expected_size_bytes")
+  expectedContentType String             @map("expected_content_type")
+  expiresAt           DateTime           @map("expires_at") @db.Timestamptz(3)
+  completedAt         DateTime?          @map("completed_at") @db.Timestamptz(3)
+  createdAt           DateTime           @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime           @map("updated_at") @db.Timestamptz(3)
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  // Expiry sweeper: open sessions past their TTL.
+  @@index([state, expiresAt])
+  @@map("upload_sessions")
+}
+
+// ── Processing job ───────────────────────────────────────────────────────────
+
+enum ProcessingPipeline {
+  video
+  document
+  image
+  file
+
+  @@map("processing_pipeline")
+}
+
+enum ProcessingJobStatus {
+  queued
+  running
+  succeeded
+  failed
+
+  @@map("processing_job_status")
+}
+
+model ProcessingJob {
+  id          String              @id // job_…
+  assetId     String              @map("asset_id")
+  pipeline    ProcessingPipeline
+  status      ProcessingJobStatus
+  attempts    Int                 @default(0)
+  /// Completed pipeline steps: [{ step, completedAt }]. A retry skips these.
+  checkpoints Json                @default("[]")
+  /// 0–100, coarse.
+  progress    Int                 @default(0)
+  errorCode   String?             @map("error_code")
+  startedAt   DateTime?           @map("started_at") @db.Timestamptz(3)
+  finishedAt  DateTime?           @map("finished_at") @db.Timestamptz(3)
+  createdAt   DateTime            @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime            @map("updated_at") @db.Timestamptz(3)
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([assetId])
+  // Lost-job reconciler: queued/running jobs stuck past a timeout.
+  @@index([status, updatedAt])
+  @@map("processing_jobs")
+}
+
+// ── Asset output ─────────────────────────────────────────────────────────────
+
+enum AssetOutputKind {
+  hls_master
+  hls_rendition
+  poster
+  thumbnail_strip
+  audio
+  document
+  image_variant
+
+  @@map("asset_output_kind")
+}
+
+model AssetOutput {
+  id             String          @id // out_…
+  assetId        String          @map("asset_id")
+  kind           AssetOutputKind
+  /// Storage object key. Never a provider URL.
+  objectKey      String          @unique @map("object_key")
+  profileVersion Int?            @map("profile_version")
+  metadata       Json            @default("{}")
+  createdAt      DateTime        @map("created_at") @db.Timestamptz(3)
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([assetId])
+  @@map("asset_outputs")
+}
+
+// ── Outbox (Streaming → Main) ────────────────────────────────────────────────
+
+enum OutboxEventStatus {
+  pending
+  published
+  dead
+
+  @@map("outbox_event_status")
+}
+
+model OutboxEvent {
+  id            String            @id // evt_… (the webhook eventId)
+  eventType     String            @map("event_type")
+  schemaVersion Int               @map("schema_version")
+  assetId       String            @map("asset_id")
+  assetVersion  Int               @map("asset_version")
+  payload       Json
+  occurredAt    DateTime          @map("occurred_at") @db.Timestamptz(3)
+  status        OutboxEventStatus @default(pending)
+  attempts      Int               @default(0)
+  nextAttemptAt DateTime          @map("next_attempt_at") @db.Timestamptz(3)
+  publishedAt   DateTime?         @map("published_at") @db.Timestamptz(3)
+  lastError     String?           @map("last_error")
+  createdAt     DateTime          @map("created_at") @db.Timestamptz(3)
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  /// One event per asset version: ordering per asset is unambiguous.
+  @@unique([assetId, assetVersion])
+  // Dispatcher (Task 11): due pending events.
+  @@index([status, nextAttemptAt])
+  @@map("outbox_events")
+}
+
+// ── Inbox (incoming object events, dedupe) ───────────────────────────────────
+
+model InboxMessage {
+  source      String
+  messageId   String    @map("message_id")
+  receivedAt  DateTime  @map("received_at") @db.Timestamptz(3)
+  processedAt DateTime? @map("processed_at") @db.Timestamptz(3)
+
+  @@id([source, messageId])
+  @@map("inbox_messages")
+}
+
+// ── Idempotency (Main → Streaming POSTs, used by Task 4) ─────────────────────
+
+enum IdempotencyState {
+  in_progress
+  completed
+
+  @@map("idempotency_state")
+}
+
+model IdempotencyRecord {
+  /// Who and what the key is scoped to, e.g. "POST /internal/v1/uploads".
+  scope          String
+  key            String
+  requestHash    String           @map("request_hash")
+  state          IdempotencyState
+  responseStatus Int?             @map("response_status")
+  responseBody   Json?            @map("response_body")
+  createdAt      DateTime         @map("created_at") @db.Timestamptz(3)
+  expiresAt      DateTime         @map("expires_at") @db.Timestamptz(3)
+
+  @@id([scope, key])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}

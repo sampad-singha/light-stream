@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NODE_ENV: test
+      LOG_FORMAT: json
+      LOG_LEVEL: warn
+      DATABASE_URL: postgresql://streaming:streaming@localhost:5432/streaming
+      TEST_DATABASE_URL: postgresql://streaming:streaming@localhost:5432/streaming_test
+      REDIS_URL: redis://localhost:6380
+      STORAGE_ENDPOINT: http://localhost:9000
+      STORAGE_REGION: us-east-1
+      STORAGE_ACCESS_KEY_ID: minioadmin
+      STORAGE_SECRET_ACCESS_KEY: minioadmin
+      STORAGE_FORCE_PATH_STYLE: 'true'
+      STORAGE_ORIGINALS_BUCKET: streaming-originals
+      STORAGE_OUTPUTS_BUCKET: streaming-outputs
+      TEST_STORAGE_ORIGINALS_BUCKET: streaming-test-originals
+      TEST_STORAGE_OUTPUTS_BUCKET: streaming-test-outputs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # postinstall runs `prisma generate`, which needs DATABASE_URL set (it is, above).
+      - run: npm ci
+
+      - name: Start Postgres, Redis and MinIO, and create the dev buckets
+        run: npm run infra:up
+
+      - name: Apply migrations to a fresh database
+        run: npm run db:migrate
+
+      - name: Check migrations match schema.prisma
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+
+      - run: npm run lint
+      - run: npm test
+      - run: npm run test:int
+      - run: npm run build
+
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color

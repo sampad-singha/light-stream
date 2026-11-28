@@ -1,0 +1,71 @@
+# Local, vendor-free dependencies for the Streaming Service (plan rule 8).
+# Host ports are overridable so they don't clash with services already running locally.
+name: light-stream
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: streaming
+      POSTGRES_PASSWORD: streaming
+      POSTGRES_DB: streaming
+    ports:
+      - '${POSTGRES_HOST_PORT:-5432}:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U streaming -d streaming']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    # AOF on: job queue state should survive a container restart.
+    command: ['redis-server', '--appendonly', 'yes']
+    ports:
+      - '${REDIS_HOST_PORT:-6380}:6379'
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    # Official MinIO images are no longer published; this is the community fork (ADR 005).
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - '${MINIO_API_HOST_PORT:-9000}:9000'
+      - '${MINIO_CONSOLE_HOST_PORT:-9001}:9001'
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ['CMD', 'mc', 'ready', 'local']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: creates the dev buckets, then exits. Test buckets are created by the test setup.
+  # In R2/S3, buckets are provisioned as infrastructure; the service never creates them.
+  minio-init:
+    profiles: ['init'] # run by 'npm run infra:up'; plain 'up --wait' fails on exited one-shots
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_local: http://minioadmin:minioadmin@minio:9000
+    entrypoint: ['mc']
+    command: ['mb', '--ignore-existing', 'local/streaming-originals', 'local/streaming-outputs']
+    restart: 'no'
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:
