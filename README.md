@@ -94,7 +94,7 @@ The **Streaming Service** is the backend that handles every uploaded file: recei
 ### 4.1 Functional scope
 
 1. **Create upload sessions** on Main's request: create an asset, return direct-to-storage upload instructions (single PUT or multipart), and set an expiry.
-2. **Detect finished uploads by itself** from storage object events, with a polling reconciler as backup. A "complete" call from Main is only a hint to speed things up. **The system must never depend on the browser reporting completion.**
+2. **Confirm finished uploads against storage.** The browser reports that it finished (through Main's "complete" call, required for both upload modes), and Streaming checks what storage actually holds. **Nothing the client reports about the upload (sizes, ETags) is trusted.** For single PUTs, storage object events are a backup trigger. An upload nobody completes is abandoned and expires (ADR 016).
 3. **Validate** each uploaded file: the real type from its bytes, its size, and the policy for that asset type.
 4. **Process** by type:
    - **video:** probe metadata, transcode to the profile's renditions (skip any above the source resolution), package as HLS (fMP4 segments), generate a poster and optional thumbnail strip, optionally extract audio.
@@ -131,14 +131,21 @@ The **Streaming Service** is the backend that handles every uploaded file: recei
    - small file → one presigned PUT URL
    - large file → multipart: part size and count. Part URLs are signed in batches on request.
 6. Main → Angular: upload instructions. Main records a PendingUpload on its side.
-7. Browser uploads bytes DIRECTLY to object storage. Neither API ever sees the bytes.
-8. Storage emits an "object created" event to a queue.
-9. Streaming consumes the event → confirmUpload(objectKey):
-     dedupe → head object → check size → asset: uploaded → create job → asset: queued
-     (one DB transaction + outbox event) → acknowledge the queue message.
-10. (Optional) Angular → Main → Streaming "complete" hint, which calls the same confirmUpload. It only speeds up the UI.
-11. Backup: the reconciler finds pending_upload sessions whose object exists and confirms them.
-12. Main saves its curriculum record with the assetId and calls attach. The asset is not shown as ready yet.
+7. Browser uploads bytes DIRECTLY to the storage provider's own endpoint (never a CDN-proxied
+   domain). Neither API ever sees the bytes. Expired URLs are renewed through Main on demand.
+8. Browser → Main → Streaming: complete (required, both modes). Streaming verifies against storage:
+     - single PUT → head object → check size
+     - multipart → ListParts (all parts, planned sizes) → CompleteMultipartUpload with
+       storage's parts list (never the client's ETags or sizes)
+   then confirmUpload: asset: uploaded → create job → asset: queued
+     (one DB transaction + outbox events). Repeating complete returns the same result.
+   If parts are missing, nothing changes: the browser uploads them and Main calls complete again.
+9. Backup, single PUT only: storage emits an "object created" event to a queue; Streaming
+   consumes it → dedupe → the same confirmUpload → acknowledge the message after the DB commit.
+10. If complete never comes, the session expires: the multipart upload is aborted, any object is
+    deleted, and the asset becomes expired. The user uploads again. Nothing auto-completes a
+    multipart upload.
+11. Main saves its curriculum record with the assetId and calls attach. The asset is not shown as ready yet.
 ```
 
 ### 5.2 Processing
@@ -224,7 +231,8 @@ These are the shapes to aim for. The OpenAPI spec generated in Task 4 is the off
 |---|---|
 | Create upload | Create asset and session, return upload instructions. Requires `Idempotency-Key`. |
 | Sign upload parts | Return presigned URLs for a batch of multipart part numbers. |
-| Complete hint | Optional fast-path confirmation. Same logic as the event path. |
+| Renew upload URL | A fresh presigned PUT for a single-PUT upload. |
+| Complete upload | Required once the browser finishes: verify against storage, then queue processing. Idempotent. |
 | Get asset / batch get | Technical status, metadata and available outputs. Used by Main's own reconciler. |
 | Attach / detach | Record whether an LMS record uses the asset. |
 | Delete | Coordinated deletion (`202`, idempotent). |
@@ -251,8 +259,9 @@ Delivery guarantees:
 ### 7.3 Storage → Streaming (object events)
 
 - Source: storage event notifications delivered through a queue (today R2 → Cloudflare Queue, consumed by HTTP pull).
+- Role: a **backup trigger for single PUTs only**. The complete call from Main is the primary trigger. Events never complete a multipart upload.
 - Handling: dedupe (inbox) → `confirmUpload` → acknowledge **only after the DB commit**.
-- Backup: the polling reconciler. The system must still be correct if this event source is turned off completely. It just becomes slower.
+- The system must still be correct if this event source is turned off completely.
 
 ### 7.4 Delivery token (spec owned by Streaming)
 
@@ -287,7 +296,7 @@ Delivery guarantees:
 |---|---|---|
 | D1 | Separate service with its own DB, joined to Main only by `assetId` | Media work is heavy and on a different scaling curve. It keeps LMS failures and media failures apart. |
 | D2 | Browser uploads directly to storage with presigned URLs | Large files never pass through either API. |
-| D3 | Upload completion detected from storage events plus a reconciler | Clients are unreliable (closed tabs, crashes). |
+| D3 | The browser triggers completion (through Main's complete call), and Streaming verifies it against storage; object events back up single PUTs | The standard direct-to-storage pattern. Storage is the source of truth: the client only says when to look. An upload nobody completes expires (ADR 016). |
 | D4 | Hexagonal ports for storage, events, queue, transcoder, signer and publisher | Vendor portability (R2 ↔ S3, etc.) and testability against MinIO. |
 | D5 | The DB is the truth, and queues carry intents only | Losing a queue must never lose work. Reconcilers can rebuild it. |
 | D6 | Transactional outbox for webhooks, and an inbox for incoming events | No lost or duplicate side effects across a crash. |
@@ -341,7 +350,7 @@ Define the layout in one module. Main never sees or stores these keys.
 
 | Scenario | Expected behaviour |
 |---|---|
-| Browser closes after upload, before any "complete" call | The object event or the reconciler confirms the upload, and processing continues |
+| Browser closes after upload, before any "complete" call | The session expires and is cleaned up; the user uploads again. (A single PUT may still be confirmed by its object event, the backup trigger.) |
 | Upload never happens | Session expires, the asset becomes `expired`, and any partial multipart upload is aborted |
 | The same object event arrives twice | The inbox drops the duplicate, so only one job runs |
 | A worker dies mid-transcode | The stalled job is re-queued and resumes from its last checkpoint or rendition |

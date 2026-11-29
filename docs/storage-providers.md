@@ -12,6 +12,12 @@ serves every provider below. Switching providers changes **environment variables
 | `STORAGE_ORIGINALS_BUCKET` / `STORAGE_OUTPUTS_BUCKET` | `streaming-originals` / `streaming-outputs` | your buckets | your buckets |
 | `STORAGE_PRESIGN_ENDPOINT` | only if browsers use another host | usually unset | usually unset |
 
+**Uploads must reach the provider's own endpoint.** Presigned URLs are signed for
+`STORAGE_PRESIGN_ENDPOINT` (or `STORAGE_ENDPOINT`). On R2 that is
+`https://<account-id>.r2.cloudflarestorage.com`. Never a custom domain proxied by Cloudflare:
+the proxy rejects request bodies over 100 MB on the Free and Pro plans, which breaks uploads
+(ADR 016). Custom domains are for delivery only (Task 12).
+
 The two bucket variables may name the same bucket. Keys carry `originals/` and `outputs/`
 prefixes either way (ADR 012).
 
@@ -35,10 +41,42 @@ The service never creates buckets. For each environment:
    `ETag` doesn't need to be exposed: the service completes multipart uploads from the parts
    list it reads from storage, never from what the browser reports.
 3. **Give credentials only what they need.** On both buckets: object get, put, delete and list,
-   plus the multipart operations (create, upload part, list parts, complete, abort). On each
-   bucket: head bucket, which the readiness check uses.
-4. **Lifecycle rules** (abort incomplete multipart uploads, optional cold storage for
-   originals) are infrastructure config, documented in Task 13.
+   plus the multipart operations (create, upload part, list parts, complete, abort, and list
+   multipart uploads, which the expiry sweep uses to abort orphans). On each bucket: head
+   bucket, which the readiness check uses.
+4. **Abort incomplete multipart uploads with a lifecycle rule** on the originals bucket (below).
+   Other lifecycle rules (cold storage for originals) come with Task 13.
+
+## Lifecycle rule: abort incomplete multipart uploads
+
+The service cleans up abandoned uploads itself: the expiry sweep aborts every multipart
+upload for an expired session's key (ADR 016). A lifecycle rule is the **second safety net**
+for anything the sweep never sees, such as an upload storage created just before a crash, for
+a session that later completed. It lives in infrastructure config, not in app code.
+
+Use **3–7 days** after initiation. That is longer than the 24 h session TTL, so the rule never
+races a live upload. Use the same S3-style rule everywhere:
+
+```json
+{
+  "Rules": [{
+    "ID": "abort-incomplete-multipart-uploads",
+    "Status": "Enabled",
+    "Filter": { "Prefix": "originals/" },
+    "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+  }]
+}
+```
+
+- **AWS S3:** `aws s3api put-bucket-lifecycle-configuration --bucket <originals-bucket>
+  --lifecycle-configuration file://lifecycle.json`. This replaces the bucket's whole lifecycle
+  configuration, so merge in any rules it already has.
+- **Cloudflare R2:** check the bucket's *Settings → Object Lifecycle Rules* in the dashboard.
+  Cloudflare documents a default rule that aborts incomplete multipart uploads after 7 days.
+  To set it explicitly: `npx wrangler r2 bucket lifecycle set <originals-bucket> --file
+  lifecycle.json`, or `npx wrangler r2 bucket lifecycle add`. R2 marks lifecycle rules as beta.
+- **MinIO (local dev):** nothing to do. MinIO removes stale incomplete uploads itself (server
+  setting `api stale_uploads_expiry`, 24 h by default).
 
 ## Running the contract suite against a provider
 

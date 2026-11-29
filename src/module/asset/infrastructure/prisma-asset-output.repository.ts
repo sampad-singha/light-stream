@@ -29,8 +29,13 @@ export class PrismaAssetOutputRepository extends AssetOutputRepository {
   }
 
   async listByAsset(assetId: string): Promise<AssetOutput[]> {
+    return this.listByAssets([assetId]);
+  }
+
+  async listByAssets(assetIds: readonly string[]): Promise<AssetOutput[]> {
+    if (assetIds.length === 0) return [];
     const rows = await this.prisma.db.assetOutput.findMany({
-      where: { assetId },
+      where: { assetId: { in: [...assetIds] } },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
     return rows.map((row) => ({

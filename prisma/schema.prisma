@@ -85,6 +85,18 @@ model UploadSession {
   objectKey           String             @unique @map("object_key")
   expectedSizeBytes   BigInt             @map("expected_size_bytes")
   expectedContentType String             @map("expected_content_type")
+  /// Declared by Main, as given.
+  fileName            String             @map("file_name")
+  /// Multipart only (a CHECK constraint enforces it): fixed at creation.
+  partSizeBytes       BigInt?            @map("part_size_bytes")
+  partCount           Int?               @map("part_count")
+  /// Multipart only: storage's upload id, null until storage has created the upload.
+  storageUploadId     String?            @map("storage_upload_id")
+  /// The authenticated caller (service token `sub`) that created the session.
+  createdBy           String             @map("created_by")
+  /// The create request's Idempotency-Key. Unique per caller: a retried create finds this
+  /// session instead of making a second asset (ADR 016).
+  idempotencyKey      String             @map("idempotency_key")
   expiresAt           DateTime           @map("expires_at") @db.Timestamptz(3)
   completedAt         DateTime?          @map("completed_at") @db.Timestamptz(3)
   createdAt           DateTime           @map("created_at") @db.Timestamptz(3)
@@ -92,6 +104,7 @@ model UploadSession {
 
   asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
 
+  @@unique([createdBy, idempotencyKey])
   // Expiry sweeper: open sessions past their TTL.
   @@index([state, expiresAt])
   @@map("upload_sessions")
@@ -217,27 +230,25 @@ model InboxMessage {
   @@map("inbox_messages")
 }
 
-// ── Idempotency (Main → Streaming POSTs, used by Task 4) ─────────────────────
+// ── Idempotency (Main → Streaming POSTs; @nestjs/idempotency store, ADR 014) ─────────────
 
-enum IdempotencyState {
-  in_progress
-  completed
-
-  @@map("idempotency_state")
-}
-
+/// One row per key: either a live lock (owner set, response null) or a completed record
+/// (owner null, response set). A row past expires_at doesn't exist for any operation.
 model IdempotencyRecord {
-  /// Who and what the key is scoped to, e.g. "POST /internal/v1/uploads".
-  scope          String
-  key            String
-  requestHash    String           @map("request_hash")
-  state          IdempotencyState
-  responseStatus Int?             @map("response_status")
-  responseBody   Json?            @map("response_body")
-  createdAt      DateTime         @map("created_at") @db.Timestamptz(3)
-  expiresAt      DateTime         @map("expires_at") @db.Timestamptz(3)
+  /// SHA-256 (hex) of the package's full key over its UTF-16 code units: fixed size whatever
+  /// the key's length, and exact (two different strings never share a hash in practice).
+  keyHash     String    @id @map("key_hash")
+  /// Fencing token of the attempt holding the lock; null once completed.
+  owner       String?
+  /// SHA-256 of scope, method, URL and body, as computed by the package.
+  fingerprint String
+  /// The stored response as JSON text (jsonb can't hold the NUL character, U+0000); null while locked.
+  response    String?
+  /// Lock expiry while locked; replay expiry once completed.
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(3)
+  createdAt   DateTime  @map("created_at") @db.Timestamptz(3)
 
-  @@id([scope, key])
+  // Purge of expired rows.
   @@index([expiresAt])
   @@map("idempotency_records")
 }

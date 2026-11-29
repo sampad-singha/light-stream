@@ -1,7 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '../../../generated/prisma/client.js';
+import { Prisma } from '../../../generated/prisma/client.js';
 import { TransactionalPrisma } from '../../../lib/database/transactional-prisma.js';
-import { UploadSessionRepository } from '../application/ports/upload-session.repository.js';
+import {
+  DuplicateUploadRequestError,
+  UploadSessionRepository,
+} from '../application/ports/upload-session.repository.js';
 import { UploadSession } from '../domain/upload-session.js';
 import { sessionStateCodec, uploadModeCodec } from './prisma-mappers.js';
 
@@ -31,23 +34,77 @@ export class PrismaUploadSessionRepository extends UploadSessionRepository {
     );
   }
 
+  async findByIdempotencyKey(
+    createdBy: string,
+    idempotencyKey: string,
+  ): Promise<UploadSession | null> {
+    return toDomain(
+      await this.prisma.db.uploadSession.findUnique({
+        where: { createdBy_idempotencyKey: { createdBy, idempotencyKey } },
+      }),
+    );
+  }
+
+  async listOpenExpiredBefore(
+    cutoff: Date,
+    limit: number,
+  ): Promise<UploadSession[]> {
+    const rows = await this.prisma.db.uploadSession.findMany({
+      where: { state: 'open', expiresAt: { lte: cutoff } },
+      orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+    return rows.map((row) => toDomain(row)!);
+  }
+
   async create(session: UploadSession): Promise<void> {
     const p = session.toProps();
-    await this.prisma.db.uploadSession.create({
-      data: {
-        id: p.id,
-        assetId: p.assetId,
-        mode: uploadModeCodec.toDb(p.mode),
-        state: sessionStateCodec.toDb(p.state),
-        objectKey: p.objectKey,
-        expectedSizeBytes: BigInt(p.expectedSizeBytes),
-        expectedContentType: p.expectedContentType,
-        expiresAt: p.expiresAt,
-        completedAt: p.completedAt,
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt,
+    try {
+      await this.prisma.db.uploadSession.create({
+        data: {
+          id: p.id,
+          assetId: p.assetId,
+          mode: uploadModeCodec.toDb(p.mode),
+          state: sessionStateCodec.toDb(p.state),
+          objectKey: p.objectKey,
+          expectedSizeBytes: BigInt(p.expectedSizeBytes),
+          expectedContentType: p.expectedContentType,
+          fileName: p.fileName,
+          partSizeBytes:
+            p.partSizeBytes === null ? null : BigInt(p.partSizeBytes),
+          partCount: p.partCount,
+          storageUploadId: p.storageUploadId,
+          createdBy: p.createdBy,
+          idempotencyKey: p.idempotencyKey,
+          expiresAt: p.expiresAt,
+          completedAt: p.completedAt,
+          createdAt: p.createdAt,
+          updatedAt: p.updatedAt,
+        },
+      });
+    } catch (error) {
+      if (isIdempotencyKeyConflict(error)) {
+        throw new DuplicateUploadRequestError(p.createdBy, p.idempotencyKey);
+      }
+      throw error;
+    }
+  }
+
+  async recordStorageUploadId(
+    sessionId: string,
+    storageUploadId: string,
+    at: Date,
+  ): Promise<boolean> {
+    const { count } = await this.prisma.db.uploadSession.updateMany({
+      where: {
+        id: sessionId,
+        mode: 'multipart',
+        state: 'open',
+        storageUploadId: null,
       },
+      data: { storageUploadId, updatedAt: at },
     });
+    return count === 1;
   }
 
   async save(session: UploadSession): Promise<void> {
@@ -64,6 +121,17 @@ export class PrismaUploadSessionRepository extends UploadSessionRepository {
   }
 }
 
+/** A unique violation on (created_by, idempotency_key), however the driver reports it. */
+function isIdempotencyKeyConflict(error: unknown): boolean {
+  if (
+    !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+    error.code !== 'P2002'
+  ) {
+    return false;
+  }
+  return /idempotency_?key/i.test(JSON.stringify(error.meta ?? {}));
+}
+
 function toDomain(row: UploadSessionRow | null): UploadSession | null {
   if (!row) return null;
   return UploadSession.restore({
@@ -74,6 +142,13 @@ function toDomain(row: UploadSessionRow | null): UploadSession | null {
     objectKey: row.objectKey,
     expectedSizeBytes: Number(row.expectedSizeBytes),
     expectedContentType: row.expectedContentType,
+    fileName: row.fileName,
+    partSizeBytes:
+      row.partSizeBytes === null ? null : Number(row.partSizeBytes),
+    partCount: row.partCount,
+    storageUploadId: row.storageUploadId,
+    createdBy: row.createdBy,
+    idempotencyKey: row.idempotencyKey,
     expiresAt: row.expiresAt,
     completedAt: row.completedAt,
     createdAt: row.createdAt,

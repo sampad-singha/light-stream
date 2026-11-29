@@ -1,9 +1,16 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, UseFilters } from '@nestjs/common';
+import { Public } from '@nestjs/authentication';
+import { ApiExcludeController } from '@nestjs/swagger';
 import { HealthCheck, HealthCheckService } from '@nestjs/terminus';
+import { HealthCheckFilter } from './health-check.filter.js';
 import { DatabaseHealthIndicator } from './indicators/database.indicator.js';
 import { RedisHealthIndicator } from './indicators/redis.indicator.js';
 import { StorageHealthIndicator } from './indicators/storage.indicator.js';
 
+/** Probes for orchestrators and load balancers: public, and not part of Main's contract. */
+@Public()
+@ApiExcludeController()
+@UseFilters(HealthCheckFilter)
 @Controller('health')
 export class HealthController {
   constructor(

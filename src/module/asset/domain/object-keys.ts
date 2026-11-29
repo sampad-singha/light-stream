@@ -1,5 +1,6 @@
 import { DomainError } from '../../../common/errors/domain-error.js';
 import type { BucketRole } from '../../../common/storage/storage.port.js';
+import { ASSET_ID_PATTERN } from './ids.js';
 
 /**
  * The service's object key layout (README §11), defined only here. Main never sees these keys.
@@ -30,14 +31,13 @@ export interface ObjectPrefixRef {
   prefix: string;
 }
 
-const ASSET_ID = /^ast_[0-9A-HJKMNP-TV-Z]{26}$/;
 /** Rendition, variant and thumbnail names: lowercase, URL-safe, no dots or slashes. */
 const NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const EXTENSION = /^[a-z0-9]{1,10}$/;
 const THUMB_FILE = /^[a-z0-9][a-z0-9_-]{0,63}\.[a-z0-9]{1,10}$/;
 
 function assetId(id: string): string {
-  if (!ASSET_ID.test(id))
+  if (!ASSET_ID_PATTERN.test(id))
     throw new InvalidObjectKeyError(`Invalid asset id: ${id}`);
   return id;
 }

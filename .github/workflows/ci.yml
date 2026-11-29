@@ -40,6 +40,11 @@ jobs:
       # postinstall runs `prisma generate`, which needs DATABASE_URL set (it is, above).
       - run: npm ci
 
+      # A throwaway public key so the app (and the OpenAPI generator) can boot. Its private
+      # half stays on the runner. Integration tests generate their own keys per run.
+      - name: Generate a throwaway service-auth key
+        run: npx tsx scripts/service-auth-keys.ts generate --kid ci --print-env >> "$GITHUB_ENV"
+
       - name: Start Postgres, Redis and MinIO, and create the dev buckets
         run: npm run infra:up
 
@@ -53,6 +58,11 @@ jobs:
       - run: npm test
       - run: npm run test:int
       - run: npm run build
+
+      # The contract with Main: docs/openapi.json must be exactly what the code generates.
+      # Breaking changes (removed/renamed fields, changed types) need a new API version.
+      - name: Check docs/openapi.json is up to date
+        run: npm run openapi:check
 
       - name: Compose logs on failure
         if: failure()

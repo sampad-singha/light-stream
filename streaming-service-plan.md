@@ -123,35 +123,37 @@
 - Create-upload use case:
   1. Validate the declared type and size against an **upload policy per asset type** in config.
   2. Create the `Asset` (`pending_upload`) and the `UploadSession`.
-  3. Choose single or multipart by a size threshold.
+  3. Choose single or multipart by a size threshold: a single presigned PUT up to the threshold, multipart above it. The threshold and the part size are config values, both 64 MiB by default (ADR 016).
   4. Return instructions with an expiry.
 - Multipart: return the part size and count only. Part URLs are signed on demand in batches, so long uploads never hold expired URLs.
 - Session TTL comes from config (for example 24 hours). Never treat the upload URL as permanent.
-- The declared type and size are **hints only**. They are verified again in Task 6 and Task 8.
+- Uploads go to the storage provider's own endpoint, never a CDN-proxied custom domain.
+- The declared type and size are **hints only**. They are verified again on completion and in Task 8.
+- **Completion:** the browser finishes, then Main calls complete. Streaming verifies against storage (HEAD for a single PUT; ListParts, then CompleteMultipartUpload from storage's parts list for multipart), then runs `confirmUpload`. The client's ETags and sizes are never used. Repeating complete returns the same result.
+- **Crash safety:** the create request's `Idempotency-Key` is stored on the session under a UNIQUE constraint per caller. A retry finds the session by it, and finishes the multipart initialisation if a crash interrupted it.
+- **Expiry:** a use case expires sessions past their TTL: abort the multipart upload, delete any object, set `expired`, write an outbox event. Task 14 schedules it.
 
-**Done when:** a file can be uploaded to MinIO with the returned instructions (single and multipart) in an integration test.
+**Done when:** a file can be uploaded to MinIO with the returned instructions (single and multipart) and reaches `queued` after the complete call, in an integration test.
 
 ---
 
 ## Task 6 — Upload detection through object events
 
-**Goal:** The service knows an upload finished without trusting the browser.
+**Goal:** A backup trigger for single-PUT uploads. The complete call from Main (Task 5) is the primary trigger and stays required.
 
 **Architectural decisions**
-- `ObjectEventSource` port. All sources feed **one idempotent use case**, `confirmUpload(objectKey)`:
-  - Adapter A: Cloudflare Queue HTTP pull consumer, for R2 event notifications.
-  - Adapter B: polling reconciler. It lists sessions still `pending_upload`, calls head on the object and confirms it. This is the safety net and also the local/MinIO mode.
-  - Adapter C: an optional "complete hint" from Main, used only for faster UI.
+- `ObjectEventSource` port. Every trigger feeds **one idempotent use case**, `confirmUpload` (built in Task 5):
+  - The complete call from Main (Task 5): the primary, required trigger for both modes.
+  - Adapter A: Cloudflare Queue HTTP pull consumer, for R2 event notifications. A backup for **single PUT only**.
   - Future adapters: SQS (S3) and MinIO notifications.
-- `confirmUpload`:
-  1. Dedupe through `InboxMessage`.
-  2. Head the object and check size against the session.
-  3. Move the asset to `uploaded`.
-  4. Create a `ProcessingJob` and move to `queued`. Steps 3 and 4 happen in one transaction, with an outbox event.
+  - There is no polling confirmation of `pending_upload` sessions. The reconciler only expires abandoned sessions (Task 14).
+- For an object event:
+  1. Dedupe through `InboxMessage` (this task).
+  2. Then `confirmUpload` (Task 5): head the object and check size against the session; move the asset to `uploaded`; create a `ProcessingJob` and move to `queued`. The state changes happen in one transaction, with an outbox event per change.
 - **Acknowledge the external message only after the DB commit.** If the service crashes before that, the message is delivered again and the dedupe catches it.
-- Multipart: completion is triggered by the service (from the hint or the reconciler) using the parts list from storage. It is never a trusted client step.
+- Multipart: completion happens only on the complete call, using the parts list from storage (Task 5). An object event never completes a multipart upload, and nothing auto-completes one; an upload nobody called complete for is abandoned and expires.
 
-**Done when:** an upload without any client "done" call still reaches `queued`, and duplicate events cause no duplicate jobs.
+**Done when:** a single-PUT object event reaches `queued` (also when complete is never called), the event plus a complete call cause no duplicate jobs, and duplicate events cause no duplicate jobs.
 
 ---
 
@@ -287,8 +289,8 @@
 **Architectural decisions**
 - Scheduled jobs run in the worker on the `maintenance` queue. **Only one instance** runs each job, using a distributed lock (PostgreSQL advisory lock or Redis lock, behind a `LockPort`).
 - Jobs:
-  1. **Expired sessions:** `pending_upload` past TTL → abort multipart, delete the object if any, set `expired`.
-  2. **Missed uploads:** `pending_upload` whose object exists → `confirmUpload` (the same use case as Task 6).
+  1. **Expired sessions:** `pending_upload` past TTL → abort multipart (every upload for the key, orphans included), delete the object if any, set `expired`. The use case exists since Task 5 (`ExpireUploadSessions`); this task schedules it.
+  2. **Missed uploads:** only **single-PUT** sessions whose object exists but was never confirmed → `confirmUpload` (the same use case as Tasks 5 and 6). It never completes a multipart upload.
   3. **Lost jobs:** `queued` or `processing` with no live queue job, or stuck past a timeout → re-enqueue from the last checkpoint.
   4. **Stalled outbox:** pending events older than a threshold → hand back to the dispatcher.
   5. **Orphan objects:** objects under `originals/` with no asset row → delete after a grace period.
@@ -352,7 +354,7 @@
 | Milestone | Tasks | Outcome |
 |---|---|---|
 | M1: Skeleton | 1–4 | Service runs, talks to Main securely, file access is provider-neutral |
-| M2: Uploads work | 5–7 | Files upload and are detected without the browser. Job system is reliable. |
+| M2: Uploads work | 5–7 | Files upload, and completion is verified against storage (never trusting the client). Job system is reliable. |
 | M3: Media ready | 8–10 | Documents, images and videos are processed into playable HLS |
 | M4: Integrated | 11–12 | Main is notified reliably, and playback is secure and cached |
 | M5: Production-ready | 13–16 | Lifecycle, self-healing, observability, proven by failure tests |

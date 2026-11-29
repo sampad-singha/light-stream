@@ -32,6 +32,14 @@ export class PrismaAssetRepository extends AssetRepository {
     return row ? toDomain(row) : null;
   }
 
+  async findManyByIds(ids: readonly string[]): Promise<Asset[]> {
+    if (ids.length === 0) return [];
+    const rows = await this.prisma.db.asset.findMany({
+      where: { id: { in: [...ids] } },
+    });
+    return rows.map(toDomain);
+  }
+
   async create(asset: Asset): Promise<void> {
     if (!asset.isNew)
       throw new Error(`Asset ${asset.id} is already persisted; use save()`);

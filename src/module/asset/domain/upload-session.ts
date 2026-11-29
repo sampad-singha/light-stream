@@ -1,4 +1,9 @@
-import { InvalidStateTransitionError } from './errors.js';
+import {
+  InvalidStateTransitionError,
+  UploadExpiredError,
+  UploadNotOpenError,
+} from './errors.js';
+import type { UploadPlan } from './upload-plan.js';
 
 export const UPLOAD_MODES = ['single', 'multipart'] as const;
 export type UploadMode = (typeof UPLOAD_MODES)[number];
@@ -17,10 +22,22 @@ export interface UploadSessionProps {
   mode: UploadMode;
   state: UploadSessionState;
   objectKey: string;
-  /** Declared by the client: a hint, verified again after upload. */
+  /** Declared by the client: a hint, verified against storage on completion. */
   expectedSizeBytes: number;
-  /** Declared by the client: a hint, verified again from the bytes. */
+  /** Declared by the client: a hint, verified again from the bytes (Task 8). */
   expectedContentType: string;
+  /** Declared by the client, as given; sanitised wherever it is used. */
+  fileName: string;
+  /** Multipart only: the size of every part but the last. */
+  partSizeBytes: number | null;
+  /** Multipart only. */
+  partCount: number | null;
+  /** Multipart only: storage's upload id, set once storage has created the upload. */
+  storageUploadId: string | null;
+  /** The authenticated caller that created the session (the token's `sub`). */
+  createdBy: string;
+  /** The create request's `Idempotency-Key`, unique per `createdBy`. */
+  idempotencyKey: string;
   expiresAt: Date;
   completedAt: Date | null;
   createdAt: Date;
@@ -34,16 +51,23 @@ export class UploadSession {
   static open(input: {
     id: string;
     assetId: string;
-    mode: UploadMode;
     objectKey: string;
+    plan: UploadPlan;
     expectedSizeBytes: number;
     expectedContentType: string;
+    fileName: string;
+    createdBy: string;
+    idempotencyKey: string;
     expiresAt: Date;
     at: Date;
   }): UploadSession {
-    const { at, ...fields } = input;
+    const { at, plan, ...fields } = input;
     return new UploadSession({
       ...fields,
+      mode: plan.mode,
+      partSizeBytes: plan.mode === 'multipart' ? plan.partSizeBytes : null,
+      partCount: plan.mode === 'multipart' ? plan.partCount : null,
+      storageUploadId: null,
       state: 'open',
       completedAt: null,
       createdAt: at,
@@ -61,18 +85,75 @@ export class UploadSession {
   get assetId(): string {
     return this.props.assetId;
   }
+  get mode(): UploadMode {
+    return this.props.mode;
+  }
   get state(): UploadSessionState {
     return this.props.state;
   }
   get objectKey(): string {
     return this.props.objectKey;
   }
+  get expectedSizeBytes(): number {
+    return this.props.expectedSizeBytes;
+  }
+  get expectedContentType(): string {
+    return this.props.expectedContentType;
+  }
+  get fileName(): string {
+    return this.props.fileName;
+  }
+  get storageUploadId(): string | null {
+    return this.props.storageUploadId;
+  }
   get expiresAt(): Date {
     return this.props.expiresAt;
+  }
+  get completedAt(): Date | null {
+    return this.props.completedAt;
+  }
+
+  /** The upload rules fixed at creation. */
+  get plan(): UploadPlan {
+    const { mode, partSizeBytes, partCount } = this.props;
+    if (mode === 'single') return { mode };
+    if (partSizeBytes === null || partCount === null) {
+      throw new Error(`Multipart upload session ${this.id} has no part layout`);
+    }
+    return { mode, partSizeBytes, partCount };
   }
 
   isExpiredAt(now: Date): boolean {
     return this.props.expiresAt.getTime() <= now.getTime();
+  }
+
+  /**
+   * Throws unless the session still takes uploads at `now`: `UploadExpiredError` once its TTL
+   * has passed (even before the sweeper marks it), `UploadNotOpenError` once completed or aborted.
+   */
+  assertOpenAt(now: Date): void {
+    if (
+      this.props.state === 'expired' ||
+      (this.props.state === 'open' && this.isExpiredAt(now))
+    ) {
+      throw new UploadExpiredError(this.id);
+    }
+    if (this.props.state !== 'open') {
+      throw new UploadNotOpenError(this.id, this.props.state);
+    }
+  }
+
+  /** Whether a create request describes the same file as the one that opened this session. */
+  matches(request: {
+    fileName: string;
+    contentType: string;
+    sizeBytes: number;
+  }): boolean {
+    return (
+      this.props.fileName === request.fileName &&
+      this.props.expectedContentType === request.contentType &&
+      this.props.expectedSizeBytes === request.sizeBytes
+    );
   }
 
   complete(at: Date): void {

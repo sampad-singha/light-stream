@@ -109,6 +109,12 @@ export abstract class StoragePort {
     input: ObjectLocation & { uploadId: string },
   ): Promise<void>;
 
+  /**
+   * Aborts every in-progress multipart upload for exactly this key, including ones whose
+   * upload id was never recorded (a crash right after creating it). Returns how many.
+   */
+  abstract abortAllMultipartUploads(location: ObjectLocation): Promise<number>;
+
   /** `null` when the object does not exist. */
   abstract headObject(location: ObjectLocation): Promise<ObjectHead | null>;
 

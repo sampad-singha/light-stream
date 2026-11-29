@@ -9,6 +9,7 @@ import {
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
+  ListMultipartUploadsCommand,
   ListObjectsV2Command,
   ListPartsCommand,
   PutObjectCommand,
@@ -254,6 +255,38 @@ export class S3StorageService extends StoragePort implements OnModuleDestroy {
     } catch (error) {
       if (s3Code(error) !== 'NoSuchUpload') throw error;
     }
+  }
+
+  async abortAllMultipartUploads(location: ObjectLocation): Promise<number> {
+    const bucket = this.bucket(location.bucket);
+    const uploadIds: string[] = [];
+    let keyMarker: string | undefined;
+    let uploadIdMarker: string | undefined;
+    do {
+      // Prefix = the key itself (MinIO only lists uploads for an exact object name); keys
+      // that merely start with it are filtered out below.
+      const page = await this.client.send(
+        new ListMultipartUploadsCommand({
+          Bucket: bucket,
+          Prefix: location.key,
+          KeyMarker: keyMarker,
+          UploadIdMarker: uploadIdMarker,
+        }),
+      );
+      for (const upload of page.Uploads ?? []) {
+        if (upload.Key === location.key && upload.UploadId) {
+          uploadIds.push(upload.UploadId);
+        }
+      }
+      const more = page.IsTruncated === true;
+      keyMarker = more ? page.NextKeyMarker : undefined;
+      uploadIdMarker = more ? page.NextUploadIdMarker : undefined;
+    } while (keyMarker || uploadIdMarker);
+
+    for (const uploadId of uploadIds) {
+      await this.abortMultipartUpload({ ...location, uploadId });
+    }
+    return uploadIds.length;
   }
 
   // ── Objects ────────────────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { createTestServiceAuthEnv } from './test/support/service-auth-env.js';
 import { resolveTestStorageBuckets } from './test/support/test-env.js';
 
 const buckets = resolveTestStorageBuckets();
@@ -14,6 +15,8 @@ export default defineConfig({
     globalSetup: ['./test/support/storage-setup.ts'],
     env: {
       NODE_ENV: 'test',
+      // Throwaway Ed25519 keys for this run (current + previous), never read from .env.
+      ...createTestServiceAuthEnv(),
       STORAGE_ORIGINALS_BUCKET: buckets.originals,
       STORAGE_OUTPUTS_BUCKET: buckets.outputs,
     },

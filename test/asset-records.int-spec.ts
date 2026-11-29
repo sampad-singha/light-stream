@@ -3,7 +3,10 @@ import { PrismaService } from '../src/lib/database/prisma.service.js';
 import { AssetOutputRepository } from '../src/module/asset/application/ports/asset-output.repository.js';
 import { AssetRepository } from '../src/module/asset/application/ports/asset.repository.js';
 import { ProcessingJobRepository } from '../src/module/asset/application/ports/processing-job.repository.js';
-import { UploadSessionRepository } from '../src/module/asset/application/ports/upload-session.repository.js';
+import {
+  DuplicateUploadRequestError,
+  UploadSessionRepository,
+} from '../src/module/asset/application/ports/upload-session.repository.js';
 import { Asset } from '../src/module/asset/domain/asset.js';
 import { ProcessingJob } from '../src/module/asset/domain/processing-job.js';
 import { UploadSession } from '../src/module/asset/domain/upload-session.js';
@@ -39,19 +42,29 @@ describe('UploadSession, ProcessingJob and AssetOutput repositories (Prisma)', (
   afterAll(() => moduleRef.close());
 
   describe('UploadSessionRepository', () => {
-    const open = () =>
+    const open = (
+      overrides: Partial<Parameters<typeof UploadSession.open>[0]> = {},
+    ) =>
       UploadSession.open({
         id: 'upl_A',
         assetId: 'ast_A',
-        mode: 'multipart',
         objectKey: 'originals/ast_A/source',
+        plan: {
+          mode: 'multipart',
+          partSizeBytes: 64 * 1024 ** 2,
+          partCount: 80,
+        },
         expectedSizeBytes: FIVE_GB,
         expectedContentType: 'video/mp4',
+        fileName: 'Lecture 1.mp4',
+        createdBy: 'main-app',
+        idempotencyKey: 'key-A',
         expiresAt: T2,
         at: T0,
+        ...overrides,
       });
 
-    it('round-trips and is found by id, asset and object key', async () => {
+    it('round-trips and is found by id, asset, object key and idempotency key', async () => {
       await sessions.create(open());
 
       const byId = await sessions.findById('upl_A');
@@ -62,6 +75,12 @@ describe('UploadSession, ProcessingJob and AssetOutput repositories (Prisma)', (
       ).toBe('upl_A');
       expect(
         await sessions.findByObjectKey('originals/other/source'),
+      ).toBeNull();
+      expect(
+        (await sessions.findByIdempotencyKey('main-app', 'key-A'))?.id,
+      ).toBe('upl_A');
+      expect(
+        await sessions.findByIdempotencyKey('another-caller', 'key-A'),
       ).toBeNull();
     });
 
@@ -81,14 +100,105 @@ describe('UploadSession, ProcessingJob and AssetOutput repositories (Prisma)', (
 
     it('allows only one session per asset', async () => {
       await sessions.create(open());
-      const second = UploadSession.open({
-        ...open().toProps(),
+
+      await expect(
+        sessions.create(
+          open({ id: 'upl_B', objectKey: 'x', idempotencyKey: 'key-B' }),
+        ),
+      ).rejects.toThrow();
+    });
+
+    it('allows one session per Idempotency-Key and caller, and says so', async () => {
+      await moduleRef
+        .get(AssetRepository)
+        .create(Asset.create({ id: 'ast_B', type: 'video', at: T0 }));
+      await sessions.create(open());
+      const sameKey = open({
         id: 'upl_B',
-        objectKey: 'x',
-        at: T0,
+        assetId: 'ast_B',
+        objectKey: 'originals/ast_B/source',
       });
 
-      await expect(sessions.create(second)).rejects.toThrow();
+      await expect(sessions.create(sameKey)).rejects.toBeInstanceOf(
+        DuplicateUploadRequestError,
+      );
+      // Another caller may use the same key.
+      await sessions.create(
+        open({
+          id: 'upl_B',
+          assetId: 'ast_B',
+          objectKey: 'originals/ast_B/source',
+          createdBy: 'another-caller',
+        }),
+      );
+    });
+
+    it('records the storage upload id once (compare-and-set)', async () => {
+      await sessions.create(open());
+
+      expect(await sessions.recordStorageUploadId('upl_A', 'mpu-1', T1)).toBe(
+        true,
+      );
+      expect(await sessions.recordStorageUploadId('upl_A', 'mpu-2', T1)).toBe(
+        false,
+      );
+      expect((await sessions.findById('upl_A'))?.storageUploadId).toBe('mpu-1');
+    });
+
+    it('lists open sessions past a cutoff, oldest first', async () => {
+      const assets = moduleRef.get(AssetRepository);
+      for (const id of ['B', 'C', 'D']) {
+        await assets.create(
+          Asset.create({ id: `ast_${id}`, type: 'video', at: T0 }),
+        );
+      }
+      const at = (minutes: number) => new Date(T0.getTime() + minutes * 60_000);
+      await sessions.create(open({ expiresAt: at(3) }));
+      await sessions.create(
+        open({
+          id: 'upl_B',
+          assetId: 'ast_B',
+          objectKey: 'b',
+          idempotencyKey: 'b',
+          expiresAt: at(1),
+        }),
+      );
+      await sessions.create(
+        open({
+          id: 'upl_C',
+          assetId: 'ast_C',
+          objectKey: 'c',
+          idempotencyKey: 'c',
+          expiresAt: at(9),
+        }),
+      );
+      const done = open({
+        id: 'upl_D',
+        assetId: 'ast_D',
+        objectKey: 'd',
+        idempotencyKey: 'd',
+        expiresAt: at(1),
+      });
+      done.complete(T1);
+      await sessions.create(done);
+
+      const due = await sessions.listOpenExpiredBefore(at(5), 10);
+
+      expect(due.map((s) => s.id)).toEqual(['upl_B', 'upl_A']);
+      expect(
+        (await sessions.listOpenExpiredBefore(at(5), 1)).map((s) => s.id),
+      ).toEqual(['upl_B']);
+    });
+
+    it('refuses a part layout on a single-PUT session (CHECK constraint)', async () => {
+      await sessions.create(open({ plan: { mode: 'single' } }));
+
+      await expect(
+        prisma.uploadSession.update({
+          where: { id: 'upl_A' },
+          data: { partCount: 3 },
+        }),
+      ).rejects.toThrow();
     });
   });
 

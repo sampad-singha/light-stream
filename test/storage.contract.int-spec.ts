@@ -273,6 +273,42 @@ describe('StoragePort contract', () => {
       ).rejects.toBeInstanceOf(MultipartUploadNotFoundError);
       expect(await storage.headObject(loc)).toBeNull();
     });
+
+    it('aborts every upload for one exact key, including unrecorded ones', async () => {
+      const loc = {
+        bucket: 'originals' as const,
+        key: key('multipart/orphans/source'),
+      };
+      const sibling = {
+        bucket: 'originals' as const,
+        key: key('multipart/orphans/source-2'),
+      };
+      const start = (l: typeof loc) =>
+        storage.createMultipartUpload({
+          ...l,
+          contentType: 'application/octet-stream',
+        });
+      const first = await start(loc);
+      const second = await start(loc);
+      const other = await start(sibling);
+
+      expect(await storage.abortAllMultipartUploads(loc)).toBe(2);
+      expect(await storage.abortAllMultipartUploads(loc)).toBe(0);
+
+      for (const { uploadId } of [first, second]) {
+        await expect(
+          storage.listUploadedParts({ ...loc, uploadId }),
+        ).rejects.toBeInstanceOf(MultipartUploadNotFoundError);
+      }
+      // A key that only starts with the same characters is left alone.
+      await expect(
+        storage.listUploadedParts({ ...sibling, uploadId: other.uploadId }),
+      ).resolves.toEqual([]);
+      await storage.abortMultipartUpload({
+        ...sibling,
+        uploadId: other.uploadId,
+      });
+    });
   });
 
   describe('objects', () => {

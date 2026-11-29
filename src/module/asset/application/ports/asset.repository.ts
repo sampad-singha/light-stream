@@ -2,6 +2,8 @@ import type { Asset } from '../../domain/asset.js';
 
 export abstract class AssetRepository {
   abstract findById(id: string): Promise<Asset | null>;
+  /** The assets that exist among `ids`, in no particular order. */
+  abstract findManyByIds(ids: readonly string[]): Promise<Asset[]>;
   /** Inserts a new asset (`asset.isNew`). */
   abstract create(asset: Asset): Promise<void>;
   /**
