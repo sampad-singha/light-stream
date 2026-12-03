@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Env } from '../../config/env.schema.js';
 import { AssetModule } from './asset.module.js';
+import { ProcessingModule } from './processing.module.js';
 import { CompleteUpload } from './application/uploads/complete-upload.js';
 import { ConfirmUpload } from './application/uploads/confirm-upload.js';
 import { CreateUpload } from './application/uploads/create-upload.js';
@@ -17,7 +18,7 @@ import { uploadSettingsFromEnv } from './infrastructure/upload-settings.from-env
  * for object events (Task 6) and `ExpireUploadSessions` on a schedule (Task 14).
  */
 @Module({
-  imports: [AssetModule],
+  imports: [AssetModule, ProcessingModule],
   providers: [
     {
       provide: UploadSettings,

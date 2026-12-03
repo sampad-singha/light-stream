@@ -21,8 +21,19 @@ services:
 
   redis:
     image: redis:7-alpine
-    # AOF on: job queue state should survive a container restart.
-    command: ['redis-server', '--appendonly', 'yes']
+    # As in production (ADR 018, docs/job-queue.md): AOF, fsynced every second, so the
+    # queue survives a restart, and no eviction, which BullMQ requires (an evicting
+    # policy would silently delete queued jobs under memory pressure).
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--appendfsync',
+        'everysec',
+        '--maxmemory-policy',
+        'noeviction',
+      ]
     ports:
       - '${REDIS_HOST_PORT:-6380}:6379'
     volumes:
@@ -62,7 +73,13 @@ services:
     environment:
       MC_HOST_local: http://minioadmin:minioadmin@minio:9000
     entrypoint: ['mc']
-    command: ['mb', '--ignore-existing', 'local/streaming-originals', 'local/streaming-outputs']
+    command:
+      [
+        'mb',
+        '--ignore-existing',
+        'local/streaming-originals',
+        'local/streaming-outputs',
+      ]
     restart: 'no'
 
 volumes:

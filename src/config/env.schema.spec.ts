@@ -178,7 +178,13 @@ describe('envSchema: upload sessions', () => {
       UPLOAD_IMAGE_MAX_SIZE: 50 * MiB,
       UPLOAD_IMAGE_CONTENT_TYPES: ['image/jpeg', 'image/png', 'image/webp'],
       UPLOAD_FILE_MAX_SIZE: 2 * GiB,
-      UPLOAD_FILE_CONTENT_TYPES: ['*/*'],
+      UPLOAD_FILE_CONTENT_TYPES: [
+        'application/zip',
+        'text/csv',
+        'text/plain',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/json',
+      ],
       UPLOAD_MULTIPART_THRESHOLD: 64 * MiB,
       UPLOAD_PART_SIZE: 64 * MiB,
       UPLOAD_SESSION_TTL_SECONDS: 86_400,
@@ -222,4 +228,199 @@ describe('envSchema: upload sessions', () => {
     expect(tooBig.success).toBe(false);
     expect(tooBig.error?.issues[0]?.path).toEqual(['UPLOAD_VIDEO_MAX_SIZE']);
   });
+});
+
+describe('envSchema: object events and inbox retention', () => {
+  const cloudflare = {
+    OBJECT_EVENTS_SOURCE: 'cloudflare-queue',
+    CLOUDFLARE_ACCOUNT_ID: 'acc',
+    CLOUDFLARE_QUEUE_ID: 'queue',
+    CLOUDFLARE_API_TOKEN: 'token',
+  };
+  const parse = (extra: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...extra });
+
+  it('defaults to no event source, with the consumer settings and 7-day inbox retention', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      OBJECT_EVENTS_SOURCE: 'none',
+      OBJECT_EVENTS_CONSUMER_ENABLED: true,
+      OBJECT_EVENTS_BATCH_SIZE: 10,
+      OBJECT_EVENTS_VISIBILITY_TIMEOUT_SECONDS: 60,
+      OBJECT_EVENTS_POLL_INTERVAL_MS: 5000,
+      CLOUDFLARE_API_BASE_URL: 'https://api.cloudflare.com/client/v4',
+      CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS: 4 * 24 * 3600,
+      INBOX_RETENTION_DAYS: 7,
+    });
+  });
+
+  it('accepts a complete Cloudflare Queue setup', () => {
+    expect(parse(cloudflare).success).toBe(true);
+  });
+
+  it.each([
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_QUEUE_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const)('requires %s for the Cloudflare source', (key) => {
+    const result = parse({ ...cloudflare, [key]: '' });
+    const withoutKey = { ...cloudflare } as Record<string, string>;
+    delete withoutKey[key];
+
+    expect(result.success).toBe(false);
+    expect(parse(withoutKey).error?.issues[0]?.path).toEqual([key]);
+  });
+
+  it('refuses inbox retention that is not longer than the queue retention', () => {
+    const equal = parse({ ...cloudflare, INBOX_RETENTION_DAYS: '4' }); // 4 days = the queue default
+    const longQueue = parse({
+      ...cloudflare,
+      CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS: String(14 * 24 * 3600),
+    });
+
+    expect(equal.error?.issues[0]?.path).toEqual(['INBOX_RETENTION_DAYS']);
+    expect(longQueue.error?.issues[0]?.path).toEqual(['INBOX_RETENTION_DAYS']);
+    expect(parse({ ...cloudflare, INBOX_RETENTION_DAYS: '5' }).success).toBe(
+      true,
+    );
+  });
+
+  it('does not apply the queue rules when events are off', () => {
+    expect(parse({ INBOX_RETENTION_DAYS: '1' }).success).toBe(true);
+  });
+
+  it.each([
+    ['OBJECT_EVENTS_SOURCE', 'minio'],
+    ['OBJECT_EVENTS_BATCH_SIZE', '101'],
+    ['OBJECT_EVENTS_BATCH_SIZE', '0'],
+    ['OBJECT_EVENTS_VISIBILITY_TIMEOUT_SECONDS', String(12 * 3600 + 1)],
+  ])('refuses %s=%s', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});
+
+describe('envSchema: job queue', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+  const MIN = 60_000;
+
+  it('defaults the policy per queue, backoff, retention and worker settings', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      JOB_QUEUE_PREFIX: 'streaming',
+      JOB_ENQUEUE_TIMEOUT: 5000,
+      JOB_CONSUMERS_ENABLED: true,
+      JOB_VIDEO_ATTEMPTS: 3,
+      JOB_VIDEO_TIMEOUT: 120 * MIN,
+      JOB_VIDEO_CONCURRENCY: 1,
+      JOB_DOCUMENT_ATTEMPTS: 5,
+      JOB_DOCUMENT_TIMEOUT: 10 * MIN,
+      JOB_DOCUMENT_CONCURRENCY: 4,
+      JOB_IMAGE_ATTEMPTS: 5,
+      JOB_IMAGE_TIMEOUT: 10 * MIN,
+      JOB_IMAGE_CONCURRENCY: 4,
+      JOB_MAINTENANCE_ATTEMPTS: 3,
+      JOB_MAINTENANCE_TIMEOUT: 15 * MIN,
+      JOB_MAINTENANCE_CONCURRENCY: 1,
+      JOB_BACKOFF_BASE: 30_000,
+      JOB_BACKOFF_MAX: 30 * MIN,
+      JOB_BACKOFF_JITTER: 0.2,
+      JOB_KEEP_COMPLETED: 24 * 60 * MIN,
+      JOB_KEEP_FAILED: 14 * 24 * 60 * MIN,
+      JOB_LOCK_DURATION: 30_000,
+      JOB_STALLED_CHECK_INTERVAL: 30_000,
+      JOB_MAX_STALLED_COUNT: 1,
+      JOB_ABORT_GRACE: 30_000,
+      JOB_SHUTDOWN_GRACE: 20_000,
+    });
+  });
+
+  it('reads durations with their unit', () => {
+    expect(
+      parse({
+        JOB_VIDEO_TIMEOUT: '90m',
+        JOB_BACKOFF_BASE: '500ms',
+        JOB_KEEP_FAILED: '30d',
+        JOB_CONSUMERS_ENABLED: 'false',
+      }).data,
+    ).toMatchObject({
+      JOB_VIDEO_TIMEOUT: 90 * MIN,
+      JOB_BACKOFF_BASE: 500,
+      JOB_KEEP_FAILED: 30 * 24 * 60 * MIN,
+      JOB_CONSUMERS_ENABLED: false,
+    });
+  });
+
+  it('refuses a backoff base longer than its max', () => {
+    expect(
+      parse({ JOB_BACKOFF_BASE: '1h', JOB_BACKOFF_MAX: '30m' }).error?.issues[0]
+        ?.path,
+    ).toEqual(['JOB_BACKOFF_BASE']);
+    expect(
+      parse({ JOB_BACKOFF_BASE: '30m', JOB_BACKOFF_MAX: '30m' }).success,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['JOB_VIDEO_TIMEOUT', '7200'],
+    ['JOB_VIDEO_TIMEOUT', '0s'],
+    ['JOB_DOCUMENT_ATTEMPTS', '0'],
+    ['JOB_IMAGE_CONCURRENCY', '0'],
+    ['JOB_BACKOFF_JITTER', '1.5'],
+    ['JOB_BACKOFF_JITTER', '-0.1'],
+    ['JOB_MAX_STALLED_COUNT', '-1'],
+    ['JOB_QUEUE_PREFIX', 'has:colon'],
+  ])('refuses %s=%s', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});
+
+describe('envSchema: processing pipelines', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+
+  it('defaults the validation, image and FFmpeg settings', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      VALIDATION_HEAD_SIZE: 64 * 1024,
+      VALIDATION_ZIP_MAX_DIRECTORY_SIZE: 16 * 1024 ** 2,
+      VALIDATION_ZIP_MAX_ENTRIES: 65_535,
+      IMAGE_MAX_PIXELS: 50_000_000,
+      IMAGE_VARIANTS_ENABLED: false,
+      IMAGE_VARIANT_WIDTHS: [320, 640, 1280],
+      IMAGE_VARIANT_QUALITY: 80,
+      FFMPEG_PATH: 'ffmpeg',
+      FFPROBE_PATH: 'ffprobe',
+    });
+  });
+
+  it('reads variant widths as a list of numbers', () => {
+    expect(
+      parse({
+        IMAGE_VARIANT_WIDTHS: ' 480, 960 ',
+        IMAGE_VARIANTS_ENABLED: 'true',
+      }).data,
+    ).toMatchObject({
+      IMAGE_VARIANT_WIDTHS: [480, 960],
+      IMAGE_VARIANTS_ENABLED: true,
+    });
+  });
+
+  it.each([
+    ['IMAGE_VARIANT_WIDTHS', ''],
+    ['IMAGE_VARIANT_WIDTHS', '320,wide'],
+    ['IMAGE_VARIANT_WIDTHS', '8'],
+    ['IMAGE_VARIANT_QUALITY', '0'],
+    ['IMAGE_MAX_PIXELS', '0'],
+    ['VALIDATION_HEAD_SIZE', '64KB'],
+    ['FFPROBE_PATH', ''],
+  ])('refuses %s=%j', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+
+  it.each(['DOCUMENT', 'IMAGE', 'FILE'])(
+    'caps UPLOAD_%s_MAX_SIZE at 5 GiB (one server-side copy)',
+    (type) => {
+      const key = `UPLOAD_${type}_MAX_SIZE`;
+      expect(parse({ [key]: '5GiB' }).success).toBe(true);
+      expect(parse({ [key]: '6GiB' }).error?.issues[0]?.path).toEqual([key]);
+    },
+  );
 });

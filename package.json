@@ -30,6 +30,7 @@
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:int": "vitest run --config ./vitest.config.int.ts",
     "test:storage": "vitest run --config ./vitest.config.storage.ts",
+    "test:r2-events": "vitest run --config ./vitest.config.r2-events.ts",
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "deploy": "nest deploy",
     "postinstall": "prisma generate"
@@ -48,11 +49,15 @@
     "@nestjs/terminus": "^12.2.0",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
+    "bullmq": "^6.7.10",
     "dotenv": "^18.0.10",
+    "file-type": "^22.3.0",
+    "image-size": "^2.3.0",
     "ioredis": "^6.1.0",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
+    "sharp": "^0.35.6",
     "ulid": "^3.0.2",
     "zod": "^4.6.7"
   },

@@ -113,6 +113,8 @@ export const outputKindCodec = codec<AssetOutputKind, DbOutputKind>(
     thumbnail_strip: 'thumbnail_strip',
     audio: 'audio',
     document: 'document',
+    file: 'file',
+    image_original: 'image_original',
     image_variant: 'image_variant',
   },
   {
@@ -122,6 +124,8 @@ export const outputKindCodec = codec<AssetOutputKind, DbOutputKind>(
     thumbnail_strip: 'thumbnail_strip',
     audio: 'audio',
     document: 'document',
+    file: 'file',
+    image_original: 'image_original',
     image_variant: 'image_variant',
   },
 );

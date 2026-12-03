@@ -27,6 +27,19 @@ export class PrismaInboxRepository extends InboxRepository {
     return count === 1;
   }
 
+  async wasProcessed(message: InboxMessageRef): Promise<boolean> {
+    const row = await this.prisma.db.inboxMessage.findUnique({
+      where: {
+        source_messageId: {
+          source: message.source,
+          messageId: message.messageId,
+        },
+      },
+      select: { processedAt: true },
+    });
+    return row?.processedAt != null;
+  }
+
   async markProcessed(message: InboxMessageRef, at: Date): Promise<void> {
     await this.prisma.db.inboxMessage.update({
       where: {

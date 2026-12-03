@@ -5,6 +5,10 @@ export const ASSET_OUTPUT_KINDS = [
   'thumbnail_strip',
   'audio',
   'document',
+  /** A generic file (`file` assets), served unchanged. */
+  'file',
+  /** The validated original image, served unchanged. */
+  'image_original',
   'image_variant',
 ] as const;
 export type AssetOutputKind = (typeof ASSET_OUTPUT_KINDS)[number];

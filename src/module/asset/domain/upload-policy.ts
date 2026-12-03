@@ -29,6 +29,16 @@ export function contentTypeMatches(
   return pattern === contentType;
 }
 
+/** Whether a (normalised) content type is on the policy's allowlist. */
+export function allowsContentType(
+  policy: UploadPolicy,
+  contentType: string,
+): boolean {
+  return policy.allowedContentTypes.some((p) =>
+    contentTypeMatches(p, contentType),
+  );
+}
+
 /** Throws `UploadTooLargeError` or `ContentTypeNotAllowedError`. */
 export function assertUploadAllowed(
   assetType: AssetType,

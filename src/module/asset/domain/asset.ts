@@ -17,6 +17,11 @@ export interface AssetProps {
   status: AssetStatus;
   version: number;
   metadata: AssetMetadata;
+  /**
+   * The real type, from the bytes (Task 8). Set once validation passes; delivery serves the
+   * file as this type, never as the declared one.
+   */
+  detectedContentType: string | null;
   errorCode: string | null;
   attached: boolean;
   profileVersion: number | null;
@@ -67,6 +72,7 @@ export class Asset {
         status: 'pending_upload',
         version: 1,
         metadata: {},
+        detectedContentType: null,
         errorCode: null,
         attached: false,
         profileVersion: null,
@@ -99,6 +105,9 @@ export class Asset {
   }
   get errorCode(): string | null {
     return this.props.errorCode;
+  }
+  get detectedContentType(): string | null {
+    return this.props.detectedContentType;
   }
   get attached(): boolean {
     return this.props.attached;
@@ -157,6 +166,30 @@ export class Asset {
       errorCode,
       occurredAt: options.at,
     });
+  }
+
+  /**
+   * Validation found the real type. Not a status change: no version bump, no event; the next
+   * status change (`ready`) carries it.
+   */
+  recordDetectedContentType(contentType: string, at: Date): void {
+    this.props = {
+      ...this.props,
+      detectedContentType: contentType,
+      updatedAt: at,
+    };
+  }
+
+  /**
+   * Adds facts found while processing (size, dimensions, duration…) to `metadata`. Keys
+   * given replace the same keys; others are kept, so each step adds its own.
+   */
+  recordMetadata(facts: Readonly<Record<string, unknown>>, at: Date): void {
+    this.props = {
+      ...this.props,
+      metadata: { ...this.props.metadata, ...facts },
+      updatedAt: at,
+    };
   }
 
   /** Events recorded since the last save, oldest first. */

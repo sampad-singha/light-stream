@@ -39,6 +39,7 @@ function assetIn(status: AssetStatus, version = 5): Asset {
     status,
     version,
     metadata: {},
+    detectedContentType: null,
     errorCode: status === 'failed' ? 'PREVIOUS_ERROR' : null,
     attached: false,
     profileVersion: null,
@@ -159,5 +160,21 @@ describe('Asset', () => {
 
     expect(asset.persistedVersion).toBe(6);
     expect(asset.pendingEvents).toHaveLength(0);
+  });
+});
+
+describe('asset processing facts', () => {
+  it('records the detected type and metadata without a version bump or an event', () => {
+    const asset = assetIn('processing');
+
+    asset.recordDetectedContentType('image/png', LATER);
+    asset.recordMetadata({ sizeBytes: 10, width: 1 }, LATER);
+    asset.recordMetadata({ width: 2, height: 3 }, LATER);
+
+    expect(asset.detectedContentType).toBe('image/png');
+    expect(asset.metadata).toEqual({ sizeBytes: 10, width: 2, height: 3 });
+    expect(asset.version).toBe(5);
+    expect(asset.pendingEvents).toEqual([]);
+    expect(asset.updatedAt).toEqual(LATER);
   });
 });

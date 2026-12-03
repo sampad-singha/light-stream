@@ -45,6 +45,17 @@ jobs:
       - name: Generate a throwaway service-auth key
         run: npx tsx scripts/service-auth-keys.ts generate --kid ci --print-env >> "$GITHUB_ENV"
 
+      # FFmpeg is installed, never bundled through npm (ADR 019). The same pinned static build
+      # as the worker image (Dockerfile, FFMPEG_IMAGE): the worker's readiness and the video
+      # tests need ffprobe.
+      - name: Install FFmpeg (the worker image's pinned build)
+        run: |
+          id=$(docker create mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9)
+          sudo docker cp "$id:/ffmpeg" /usr/local/bin/ffmpeg
+          sudo docker cp "$id:/ffprobe" /usr/local/bin/ffprobe
+          docker rm "$id"
+          ffprobe -version | head -n 1
+
       - name: Start Postgres, Redis and MinIO, and create the dev buckets
         run: npm run infra:up
 

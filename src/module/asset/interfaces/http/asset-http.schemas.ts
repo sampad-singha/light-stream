@@ -37,10 +37,18 @@ export const assetViewSchema = z
       ),
     attached: z.boolean(),
     errorCode: z.string().nullable().describe('Set when status is failed'),
+    detectedContentType: z
+      .string()
+      .nullable()
+      .describe(
+        'The real type, detected from the bytes during processing (null until then). Delivery uses it, not the type declared at upload',
+      ),
     profileVersion: z.number().int().nullable(),
     metadata: z
       .record(z.string(), z.unknown())
-      .describe('Duration, dimensions, page count…'),
+      .describe(
+        'Facts found while processing: sizeBytes; images width and height; videos durationSeconds, width, height, codecs…',
+      ),
     outputs: z
       .array(
         z.object({

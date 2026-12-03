@@ -30,20 +30,60 @@ describe('ProcessingJob', () => {
     const job = newJob();
 
     job.start(T1);
-    job.fail('TIMEOUT', T1);
+    job.retryLater('PROCESSING_TIMEOUT', T1);
     job.start(T2);
 
     expect(job.status).toBe('running');
     expect(job.attempts).toBe(2);
-    expect(job.toProps().errorCode).toBeNull();
+    expect(job.errorCode).toBeNull();
     expect(job.toProps().startedAt).toEqual(T1);
+  });
+
+  it('waits queued between attempts, keeping the last errorCode', () => {
+    const job = newJob();
+    job.start(T1);
+
+    job.retryLater('PROCESSING_FAILED', T2);
+
+    expect(job.status).toBe('queued');
+    expect(job.errorCode).toBe('PROCESSING_FAILED');
+    expect(job.toProps().updatedAt).toEqual(T2);
+    expect(() => job.retryLater('X', T2)).toThrow(InvalidStateTransitionError);
+  });
+
+  it('goes back to queued without an error when a worker hands it back', () => {
+    const job = newJob();
+    job.start(T1);
+
+    job.release(T2);
+
+    expect(job.status).toBe('queued');
+    expect(job.errorCode).toBeNull();
+    expect(job.attempts).toBe(1);
+    expect(() => job.release(T2)).toThrow(InvalidStateTransitionError);
+  });
+
+  it('fails for good from running or queued, never again after', () => {
+    const running = newJob();
+    running.start(T1);
+    running.fail('PROCESSING_TIMEOUT', T2);
+    const queued = newJob();
+    queued.fail('PROCESSING_INTERRUPTED', T2);
+
+    for (const job of [running, queued]) {
+      expect(job.status).toBe('failed');
+      expect(job.isFinished).toBe(true);
+      expect(job.toProps().finishedAt).toEqual(T2);
+      expect(() => job.fail('X', T2)).toThrow(InvalidStateTransitionError);
+      expect(() => job.start(T2)).toThrow(InvalidStateTransitionError);
+    }
   });
 
   it('keeps checkpoints across retries so completed steps are skipped', () => {
     const job = newJob();
     job.start(T1);
     job.completeStep('validation', T1);
-    job.fail('CRASH', T1);
+    job.retryLater('CRASH', T1);
 
     job.start(T2);
 

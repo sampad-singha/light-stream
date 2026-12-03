@@ -10,6 +10,7 @@ export function toAssetView({ asset, outputs }: AssetWithOutputs): AssetView {
     version: asset.version,
     attached: asset.attached,
     errorCode: asset.errorCode,
+    detectedContentType: asset.detectedContentType,
     profileVersion: asset.profileVersion,
     metadata: { ...asset.metadata },
     outputs: outputs.map((o) => ({

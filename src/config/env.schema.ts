@@ -1,9 +1,12 @@
 import { z } from 'zod';
 import { byteSize } from './byte-size.js';
+import { duration } from './duration.js';
 
 const port = z.coerce.number().int().min(1).max(65_535);
 const positiveMs = z.coerce.number().int().positive();
 const seconds = z.coerce.number().int().positive();
+const attempts = z.coerce.number().int().min(1).max(100);
+const concurrency = z.coerce.number().int().min(1).max(64);
 /** S3 bucket naming rules (also accepted by R2 and MinIO). */
 const bucketName = z
   .string()
@@ -48,8 +51,14 @@ const GiB = 1024 ** 3;
 const MIN_PART_SIZE = 5 * MiB;
 const MAX_PART_SIZE = 5 * GiB;
 const MAX_SINGLE_PUT = 5 * GiB;
+const MAX_SINGLE_COPY = 5 * GiB;
 const MAX_PARTS = 10_000;
 const MAX_PRESIGN_SECONDS = 7 * 24 * 60 * 60;
+/** Defaults of duration variables, in milliseconds (what they parse to). */
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 const ASSET_TYPE_PREFIXES = ['VIDEO', 'DOCUMENT', 'IMAGE', 'FILE'] as const;
 
 /**
@@ -135,7 +144,14 @@ export const envSchema = z
       'image/webp',
     ]),
     UPLOAD_FILE_MAX_SIZE: byteSize.default(2 * GiB),
-    UPLOAD_FILE_CONTENT_TYPES: contentTypePatterns.default(['*/*']),
+    /** An allowlist (ADR 019): anything else, executables included, fails with TYPE_NOT_ALLOWED. */
+    UPLOAD_FILE_CONTENT_TYPES: contentTypePatterns.default([
+      'application/zip',
+      'text/csv',
+      'text/plain',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/json',
+    ]),
     /** Files up to this size get one presigned PUT; larger ones a multipart upload. */
     UPLOAD_MULTIPART_THRESHOLD: byteSize.default(64 * MiB),
     /** Size of every multipart part except the last (5 MiB – 5 GiB). */
@@ -153,6 +169,159 @@ export const envSchema = z
       .int()
       .nonnegative()
       .default(300),
+
+    // Object events (ADR 017): a backup trigger for single-PUT uploads. The complete call
+    // from Main is the primary trigger, so `none` is a complete, correct setup.
+    OBJECT_EVENTS_SOURCE: z.enum(['none', 'cloudflare-queue']).default('none'),
+    /** On/off switch for the worker's consumer, independent of the source. */
+    OBJECT_EVENTS_CONSUMER_ENABLED: z.stringbool().default(true),
+    OBJECT_EVENTS_BATCH_SIZE: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .default(10),
+    /** How long a pulled message stays leased to this worker before it is redelivered. */
+    OBJECT_EVENTS_VISIBILITY_TIMEOUT_SECONDS: seconds
+      .max(12 * 60 * 60)
+      .default(60),
+    /** Wait between polls when the queue was empty. A full batch re-polls at once. */
+    OBJECT_EVENTS_POLL_INTERVAL_MS: positiveMs.default(5000),
+    CLOUDFLARE_API_BASE_URL: z
+      .url({ protocol: /^https?$/ })
+      .default('https://api.cloudflare.com/client/v4'),
+    CLOUDFLARE_ACCOUNT_ID: z.string().min(1).optional(),
+    CLOUDFLARE_QUEUE_ID: z.string().min(1).optional(),
+    /** Needs Queues read + write (dashboard: Account › Queues › Edit). */
+    CLOUDFLARE_API_TOKEN: z.string().min(1).optional(),
+    /**
+     * The queue's own message retention (Cloudflare default: 4 days), mirrored here so the
+     * inbox rule below can be checked at startup. Keep it in sync with the queue.
+     */
+    CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS: seconds
+      .max(14 * 24 * 60 * 60)
+      .default(4 * 24 * 60 * 60),
+
+    /**
+     * How long processed inbox messages are kept for dedupe. MUST be longer than the
+     * queue's message retention, or a late redelivery would no longer be recognised.
+     */
+    INBOX_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
+
+    // Processing pipelines (ADR 019).
+    /** How much of the start of a file is read to detect its type. */
+    VALIDATION_HEAD_SIZE: byteSize.default(64 * 1024),
+    /** ZIP containers: the largest central directory read, and the most entries accepted. */
+    VALIDATION_ZIP_MAX_DIRECTORY_SIZE: byteSize.default(16 * MiB),
+    VALIDATION_ZIP_MAX_ENTRIES: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(65_535),
+    /** Images with more pixels than this fail with IMAGE_DIMENSIONS_TOO_LARGE. */
+    IMAGE_MAX_PIXELS: z.coerce.number().int().positive().default(50_000_000),
+    /** Resized WebP copies of images. Off by default. */
+    IMAGE_VARIANTS_ENABLED: z.stringbool().default(false),
+    /** Variant widths in pixels, comma-separated. Widths above the image's are skipped. */
+    IMAGE_VARIANT_WIDTHS: z
+      .string()
+      .transform((value) =>
+        value
+          .split(',')
+          .map((w) => w.trim())
+          .filter(Boolean)
+          .map(Number),
+      )
+      .pipe(
+        z
+          .array(z.number().int().min(16).max(8192))
+          .min(1, 'must list at least one width'),
+      )
+      .default([320, 640, 1280]),
+    IMAGE_VARIANT_QUALITY: z.coerce.number().int().min(1).max(100).default(80),
+    /** FFmpeg is installed, never bundled (ADR 019). Default: found on PATH. */
+    FFMPEG_PATH: z.string().min(1).default('ffmpeg'),
+    FFPROBE_PATH: z.string().min(1).default('ffprobe'),
+
+    // Job queue (ADR 018): BullMQ on REDIS_URL. Durations take a unit: ms, s, m, h, d.
+    /** Redis key prefix of every queue. Tests use their own. */
+    JOB_QUEUE_PREFIX: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{1,64}$/, 'must be 1-64 of A-Z a-z 0-9 _ -')
+      .default('streaming'),
+    /**
+     * Longest an enqueue waits for Redis. Past it the caller fails and retries; an enqueue that
+     * lands later anyway is harmless (same job id).
+     */
+    JOB_ENQUEUE_TIMEOUT: duration.default(5 * SECOND),
+    /** On/off switch for the worker's job consumers. */
+    JOB_CONSUMERS_ENABLED: z.stringbool().default(true),
+    /** Attempts per job, the first one included. */
+    JOB_VIDEO_ATTEMPTS: attempts.default(3),
+    /** Hard limit per attempt: the work is aborted (child processes killed) when it passes. */
+    JOB_VIDEO_TIMEOUT: duration.default(2 * HOUR),
+    /** Jobs one worker process runs at once. Video: FFmpeg uses every core, so scale out instead. */
+    JOB_VIDEO_CONCURRENCY: concurrency.default(1),
+    JOB_DOCUMENT_ATTEMPTS: attempts.default(5),
+    JOB_DOCUMENT_TIMEOUT: duration.default(10 * MINUTE),
+    JOB_DOCUMENT_CONCURRENCY: concurrency.default(4),
+    JOB_IMAGE_ATTEMPTS: attempts.default(5),
+    JOB_IMAGE_TIMEOUT: duration.default(10 * MINUTE),
+    JOB_IMAGE_CONCURRENCY: concurrency.default(4),
+    JOB_MAINTENANCE_ATTEMPTS: attempts.default(3),
+    JOB_MAINTENANCE_TIMEOUT: duration.default(15 * MINUTE),
+    JOB_MAINTENANCE_CONCURRENCY: concurrency.default(1),
+    /** Delay before the first retry; it doubles with each further retry, up to JOB_BACKOFF_MAX. */
+    JOB_BACKOFF_BASE: duration.default(30 * SECOND),
+    JOB_BACKOFF_MAX: duration.default(30 * MINUTE),
+    /** Each delay varies by up to this fraction either way (0.2 = ±20 %), never above the max. */
+    JOB_BACKOFF_JITTER: z.coerce.number().min(0).max(1).default(0.2),
+    /** How long finished jobs stay in Redis for inspection. The database keeps the history. */
+    JOB_KEEP_COMPLETED: duration.default(DAY),
+    JOB_KEEP_FAILED: duration.default(14 * DAY),
+    /**
+     * A running job's lock, renewed while its worker lives. When a worker dies, its jobs are
+     * taken over once the lock expires (found by the stalled check, every interval).
+     */
+    JOB_LOCK_DURATION: duration.default(30 * SECOND),
+    JOB_STALLED_CHECK_INTERVAL: duration.default(30 * SECOND),
+    /**
+     * How many times a job may be taken over from a dead worker. One more interruption fails
+     * it for good (PROCESSING_INTERRUPTED), so a job that crashes its worker can't loop.
+     */
+    JOB_MAX_STALLED_COUNT: z.coerce.number().int().min(0).max(10).default(1),
+    /** After a timeout, how long the work has to stop before the attempt is given up anyway. */
+    JOB_ABORT_GRACE: duration.default(30 * SECOND),
+    /**
+     * On shutdown, how long running jobs may finish. The rest are stopped and put back in
+     * their queue without using an attempt.
+     */
+    JOB_SHUTDOWN_GRACE: duration.default(20 * SECOND),
+  })
+  .superRefine((env, ctx) => {
+    if (env.OBJECT_EVENTS_SOURCE !== 'cloudflare-queue') return;
+    for (const key of [
+      'CLOUDFLARE_ACCOUNT_ID',
+      'CLOUDFLARE_QUEUE_ID',
+      'CLOUDFLARE_API_TOKEN',
+    ] as const) {
+      if (!env[key]) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: 'is required when OBJECT_EVENTS_SOURCE=cloudflare-queue',
+        });
+      }
+    }
+    const inboxSeconds = env.INBOX_RETENTION_DAYS * 24 * 60 * 60;
+    if (inboxSeconds <= env.CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['INBOX_RETENTION_DAYS'],
+        message:
+          'must be longer than the queue message retention (CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS), so a redelivered message is still deduplicated',
+      });
+    }
   })
   .superRefine((env, ctx) => {
     if (
@@ -172,6 +341,17 @@ export const envSchema = z
         message: 'must be at most 5 GiB (the largest single PUT S3 accepts)',
       });
     }
+    // Documents, images and files are published with one server-side copy (ADR 019).
+    for (const type of ['DOCUMENT', 'IMAGE', 'FILE'] as const) {
+      if (env[`UPLOAD_${type}_MAX_SIZE`] > MAX_SINGLE_COPY) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [`UPLOAD_${type}_MAX_SIZE`],
+          message:
+            'must be at most 5 GiB (the largest object one CopyObject copies)',
+        });
+      }
+    }
     for (const type of ASSET_TYPE_PREFIXES) {
       const max = env[`UPLOAD_${type}_MAX_SIZE`];
       if (max > env.UPLOAD_PART_SIZE * MAX_PARTS) {
@@ -181,6 +361,15 @@ export const envSchema = z
           message: `needs more than ${MAX_PARTS} parts of UPLOAD_PART_SIZE; raise the part size`,
         });
       }
+    }
+  })
+  .superRefine((env, ctx) => {
+    if (env.JOB_BACKOFF_BASE > env.JOB_BACKOFF_MAX) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['JOB_BACKOFF_BASE'],
+        message: 'must not be longer than JOB_BACKOFF_MAX',
+      });
     }
   })
   .superRefine((env, ctx) => {

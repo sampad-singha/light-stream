@@ -36,8 +36,12 @@ export interface ProcessingJobProps {
 }
 
 /**
- * Processing of one asset by one pipeline. Completed steps are checkpointed, so a retry
- * (a new attempt of the same job) skips them.
+ * Processing of one asset by one pipeline; its id is also the queue's job id (ADR 018).
+ * Completed steps are checkpointed, so a retry (a new attempt of the same job) skips them.
+ *
+ * `queued → running → succeeded | failed`, and back to `queued` between attempts or when a
+ * shutting-down worker hands it back. `succeeded` and `failed` are final: an admin retry
+ * creates a new job, so each keeps its own attempt history.
  */
 export class ProcessingJob {
   private constructor(private props: ProcessingJobProps) {}
@@ -83,17 +87,27 @@ export class ProcessingJob {
   get checkpoints(): readonly Checkpoint[] {
     return this.props.checkpoints;
   }
+  get pipeline(): ProcessingPipeline {
+    return this.props.pipeline;
+  }
+  get errorCode(): string | null {
+    return this.props.errorCode;
+  }
+  /** `succeeded` or `failed`: it never runs again. */
+  get isFinished(): boolean {
+    return this.props.status === 'succeeded' || this.props.status === 'failed';
+  }
 
   /**
-   * A worker picked the job up. Allowed from `queued`, from `failed` (retry), and from
-   * `running` (a stalled attempt whose worker died is taken over).
+   * A worker picked the job up. Allowed from `queued`, and from `running` (a stalled
+   * attempt whose worker died is taken over).
    */
   start(at: Date): void {
-    if (this.props.status === 'succeeded') {
+    if (this.isFinished) {
       throw new InvalidStateTransitionError(
         'ProcessingJob',
         this.id,
-        'succeeded',
+        this.props.status,
         'running',
       );
     }
@@ -143,8 +157,32 @@ export class ProcessingJob {
     };
   }
 
+  /** The attempt failed and another one follows; the job waits in its queue meanwhile. */
+  retryLater(errorCode: string, at: Date): void {
+    this.assertRunning('queued');
+    if (!errorCode) throw new MissingErrorCodeError('ProcessingJob', this.id);
+    this.props = { ...this.props, status: 'queued', errorCode, updatedAt: at };
+  }
+
+  /** A shutting-down worker handed the attempt back unfinished; it doesn't count as a failure. */
+  release(at: Date): void {
+    this.assertRunning('queued');
+    this.props = { ...this.props, status: 'queued', updatedAt: at };
+  }
+
+  /**
+   * Final failure. Also allowed from `queued`: a job can be given up on without a running
+   * attempt (its start never committed, or it was interrupted too often).
+   */
   fail(errorCode: string, at: Date): void {
-    this.assertRunning('failed');
+    if (this.isFinished) {
+      throw new InvalidStateTransitionError(
+        'ProcessingJob',
+        this.id,
+        this.props.status,
+        'failed',
+      );
+    }
     if (!errorCode) throw new MissingErrorCodeError('ProcessingJob', this.id);
     this.props = {
       ...this.props,

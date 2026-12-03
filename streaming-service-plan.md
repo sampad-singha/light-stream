@@ -26,7 +26,7 @@
 | Concern | Port | Default adapter | Swap options (adapter only) |
 |---|---|---|---|
 | Object storage | `StoragePort` | S3-compatible client (R2 via endpoint) | AWS S3, MinIO, GCS (S3 interop), Azure (new adapter) |
-| "Object uploaded" events | `ObjectEventSource` | Cloudflare Queue (HTTP pull) | S3 → SQS / EventBridge, MinIO → webhook/AMQP, Polling fallback |
+| "Object uploaded" events (backup trigger) | `ObjectEventSource` | Cloudflare Queue (HTTP pull); `none` locally | S3 → SQS / EventBridge |
 | Background jobs | `JobQueuePort` | BullMQ + Redis | SQS, RabbitMQ, pg-boss |
 | Transcoding | `TranscoderPort` | Local FFmpeg | AWS MediaConvert, external encoder API |
 | Delivery tokens | `DeliveryTokenSigner` + edge verifier | HMAC path token + Cloudflare Worker | CloudFront Function / Lambda@Edge, Fastly Compute, Nginx `secure_link` |
@@ -144,8 +144,13 @@
 **Architectural decisions**
 - `ObjectEventSource` port. Every trigger feeds **one idempotent use case**, `confirmUpload` (built in Task 5):
   - The complete call from Main (Task 5): the primary, required trigger for both modes.
-  - Adapter A: Cloudflare Queue HTTP pull consumer, for R2 event notifications. A backup for **single PUT only**.
-  - Future adapters: SQS (S3) and MinIO notifications.
+  - Adapter `cloudflare-queue`: Cloudflare Queue HTTP pull consumer, for R2 event notifications (rule: object-create, prefix `originals/` only). A backup trigger.
+  - Adapter `none` (default, local dev): events off; the complete call alone is correct.
+  - An in-memory fake for tests. No MinIO notification adapter: it would never run in production for a backup-only path. Future: SQS (S3).
+  - Consumer (worker only): batch 10, visibility timeout 60 s, 5 s poll interval when the queue isn't full, an on/off switch. Queue side: max retries 5 and a dead-letter queue with no automatic consumer.
+  - Message handling: ack after the DB commit; transient errors stay unacknowledged; unknown keys, duplicates, refusals and malformed messages are acknowledged and logged (ADR 017).
+  - Events for completed multipart objects confirm idempotently too (a crash between storage completion and the DB commit).
+  - Inbox retention 7 days (config), longer than the queue's message retention (checked at startup); the purge is scheduled in Task 14.
   - There is no polling confirmation of `pending_upload` sessions. The reconciler only expires abandoned sessions (Task 14).
 - For an object event:
   1. Dedupe through `InboxMessage` (this task).
@@ -162,13 +167,16 @@
 **Goal:** Reliable background execution with automatic retry.
 
 **Architectural decisions**
-- `JobQueuePort` with `enqueue(jobType, payload, options)` and a consumer registration interface. The default adapter is BullMQ.
-- Use separate queues per workload: `video`, `document`, `image`, `webhooks` and `maintenance`. Each has its own concurrency setting, so a video backlog never blocks documents or webhooks.
-- Deterministic job IDs (`{assetId}:{pipeline}:{attempt-group}`) prevent duplicate enqueues.
-- Retry policy per queue comes from config: max attempts, exponential backoff with jitter, and a hard timeout per job.
-- Stalled jobs from dead workers are re-queued automatically. That is the adapter's job, and it is configured in this task.
-- **Final failure:** after the last attempt, run a domain use case that marks the asset `failed` with an `errorCode` and writes an outbox event. Failed jobs are kept for inspection.
-- Enqueue happens **after** the DB commit. If enqueue fails, the reconciler (Task 14) re-enqueues anything `queued` with no live job.
+- Ports `JobQueue` (enqueue) and `JobWorkers` (consume, worker only), with a `JobConsumer` the application implements. The default adapter is BullMQ (ADR 018).
+- Use separate queues per workload: `video`, `document`, `image`, `webhooks` and `maintenance`. Each has its own concurrency setting, so a video backlog never blocks documents or webhooks. `webhooks` and its retry policy come in Task 11; generic files run on `document`.
+- **Job IDs: the queue job id is the `ProcessingJob` row id (`job_…`).** A duplicate enqueue with the same id is a no-op. An admin retry creates a new `ProcessingJob` row, so a new job id, and the old attempt history is kept. The reconciler decides from the DB status, not from Redis: a failed job keeps its id in Redis for its retention period, so re-adding it would be ignored.
+- Retry policy per queue comes from config: max attempts, exponential backoff (30 s doubling to at most 30 min, ±20 % jitter), and a hard timeout per job that **stops the work** (its signal kills child processes). BullMQ has no job timeout of its own; the adapter's wrapper provides it.
+  - video 3 attempts, 2 h; document and image 5 attempts, 10 min; maintenance 3 attempts, 15 min. Concurrency per worker: video 1, document 4, image 4, maintenance 1.
+- Stalled jobs from dead workers are re-queued automatically (lock + stalled check, configured in this task). A job interrupted more than `JOB_MAX_STALLED_COUNT` times fails with `PROCESSING_INTERRUPTED`. On shutdown, running jobs get a grace period, then go back to the queue without using an attempt.
+- **Final failure:** after the last attempt, a use case marks the job and the asset `failed` with an `errorCode` and writes an outbox event, before the queue records the failure. Failed jobs are kept 14 days for inspection, completed ones 1 day.
+- Enqueue happens **directly after** the DB commit, not through the outbox. A failed enqueue fails the caller, whose retry enqueues; a lost one (crash between commit and enqueue) is left to the reconciler (Task 14), which re-enqueues anything `queued` with no live job.
+- Redis: AOF with `appendfsync everysec` and `maxmemory-policy noeviction` in production and in Compose; both runtimes warn at startup when the policy isn't `noeviction` (docs/job-queue.md).
+- Pipeline handlers arrive in Task 8. Until then production registers none, no queue is consumed, and jobs wait. Tests use test-only handlers.
 
 **Done when:** a deliberately failing job retries, then marks the asset `failed`. Killing a worker mid-job leads to the job being picked up again.
 
@@ -179,16 +187,21 @@
 **Goal:** Every upload is checked before processing, and documents and images become `ready`.
 
 **Architectural decisions**
-- The pipeline is a list of **steps** with checkpoints. Each step records its completion on `ProcessingJob`, and a retry skips completed steps. The same framework is reused by video in Task 9.
+- The pipeline is a list of **steps** with checkpoints. Each step records its completion on `ProcessingJob`, in the same transaction as its results, and a retry skips completed steps. The same framework is reused by video in Task 9 (ADR 019).
+- **Permanent vs transient failures:** `UNSUPPORTED_FILE_TYPE`, `TYPE_NOT_ALLOWED`, `SIZE_MISMATCH`, `FILE_TOO_LARGE`, `CORRUPT_FILE`, `MACRO_ENABLED_DOCUMENT` and `IMAGE_DIMENSIONS_TOO_LARGE` fail on the first attempt (BullMQ's unrecoverable error, behind the queue port). Storage or DB errors, timeouts and anything unknown are retried.
 - Validation:
-  - Detect the real file type from magic bytes, not the extension or MIME header.
+  - Detect the real file type from the bytes, not the extension or MIME header: `file-type` on the head (behind a `FileTypeDetector` port), ZIP containers by their central directory only (never extracted; zip-bomb safe), text by content. Only the needed byte ranges are read.
+  - Reject Office files with VBA macros (`MACRO_ENABLED_DOCUMENT`).
+  - The real type is the truth: saved as `detectedContentType` and used for delivery. A different but allowed type passes (logged); `TYPE_NOT_ALLOWED` only when the real type isn't allowed.
   - Check the size limit and the allowed-types policy again.
-- Metadata:
-  - Documents: page count, if cheap to get.
-  - Images: dimensions.
-  - Video: run `ffprobe` through `TranscoderPort` for duration, resolution and codecs. Then hand off to the video pipeline.
-- Documents: no conversion. The asset becomes `ready` with its original as the output.
-- Images: optional resized versions behind a feature flag.
+- Metadata (an extensible field):
+  - Documents: none for now (page counts skipped).
+  - Images: dimensions from the header only; over `IMAGE_MAX_PIXELS` (50 MP) fails.
+  - Video: run `ffprobe` through `TranscoderPort` (on a presigned GET) for duration, resolution and codecs. Then hand off to the video pipeline (Task 9 registers it).
+- Documents and generic files: no conversion. The asset becomes `ready` with its original as the output, copied inside storage to `outputs/` (originals are never served).
+- Generic files: an allowlist (ZIP, CSV, TXT, XLSX, JSON); ZIPs stored as-is; a content-scan step hook for a future virus scanner.
+- Images: optional resized WebP versions behind a feature flag (off): configured widths, never upscaled, auto-rotated, metadata stripped (`sharp`, behind an `ImageProcessor` port).
+- FFmpeg is installed, not bundled: pinned in the worker image and CI, paths from config, and the worker is not ready without ffprobe.
 - Workers stream from storage. Files go to local temp disk only when a tool needs random access.
 
 **Done when:** PDF/DOCX/PPTX/images reach `ready`, a renamed `.exe` disguised as `.pdf` fails with a clear `errorCode`, and a retry after a mid-pipeline crash resumes.
@@ -203,7 +216,8 @@
 - `TranscoderPort` (probe, transcode rendition, extract audio, capture frame). The default adapter runs FFmpeg as a child process with a timeout and progress parsing.
 - **Encoding profiles are versioned config** (for example `profile v1` = 1080p/720p/480p with set bitrates). The asset stores `profileVersion`, and outputs live under `v{profileVersion}/`, so a future re-encode never overwrites live files.
 - Skip renditions larger than the source resolution.
-- **Fan-out and fan-in:** one child job per rendition, plus a parent "finalize" job that runs when all children succeed (BullMQ flows, or an equivalent behind the port). Renditions are retried individually.
+- **Fan-out and fan-in:** one child job per rendition, plus a parent "finalize" job that runs when all children succeed (BullMQ flows, or an equivalent behind the port). Renditions are retried individually. Rendition job ids derive from the `ProcessingJob` id (ADR 018).
+- **Timeout per rendition** based on the video's duration (e.g. `duration × 2 + 15 min`, with a cap) instead of the flat 2 h of Task 7.
 - Workspace: each job gets its own temp directory, deleted in `finally` and swept on worker startup.
 - **Disk-based admission:** a worker accepts a video job only when free disk is at least the source size times a configurable factor.
 - Upload each finished rendition right away, then delete its local copy.
@@ -291,7 +305,7 @@
 - Jobs:
   1. **Expired sessions:** `pending_upload` past TTL → abort multipart (every upload for the key, orphans included), delete the object if any, set `expired`. The use case exists since Task 5 (`ExpireUploadSessions`); this task schedules it.
   2. **Missed uploads:** only **single-PUT** sessions whose object exists but was never confirmed → `confirmUpload` (the same use case as Tasks 5 and 6). It never completes a multipart upload.
-  3. **Lost jobs:** `queued` or `processing` with no live queue job, or stuck past a timeout → re-enqueue from the last checkpoint.
+  3. **Lost jobs:** `queued` or `processing` with no live queue job, or stuck past a timeout → re-enqueue from the last checkpoint. Decide from the DB status, never from Redis: a job id that failed is still held by Redis for its retention, so the same id can't be re-added; create a new `ProcessingJob` instead (ADR 018).
   4. **Stalled outbox:** pending events older than a threshold → hand back to the dispatcher.
   5. **Orphan objects:** objects under `originals/` with no asset row → delete after a grace period.
   6. **Temp disk:** clean the worker workspace.

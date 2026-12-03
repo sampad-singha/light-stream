@@ -46,6 +46,8 @@ The service never creates buckets. For each environment:
    bucket, which the readiness check uses.
 4. **Abort incomplete multipart uploads with a lifecycle rule** on the originals bucket (below).
    Other lifecycle rules (cold storage for originals) come with Task 13.
+5. **R2 only, optional:** the object-create event notification on `originals/`, with its
+   queue and dead-letter queue, a backup trigger for uploads (`docs/object-events.md`).
 
 ## Lifecycle rule: abort incomplete multipart uploads
 

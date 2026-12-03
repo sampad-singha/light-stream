@@ -598,7 +598,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       expect(await prisma.asset.count()).toBe(0);
     });
 
-    it('accepts any video/* type for video and any type for file', async () => {
+    it('accepts any video/* type for video, and only allowlisted types for file', async () => {
       await api
         .create({ ...videoUpload(1000), contentType: 'video/quicktime' })
         .expect(201);
@@ -610,6 +610,15 @@ describe('Upload sessions (HTTP, MinIO)', () => {
           sizeBytes: 1000,
         })
         .expect(201);
+      const refused = await api
+        .create({
+          assetType: 'file',
+          fileName: 'setup.exe',
+          contentType: 'application/x-msdownload',
+          sizeBytes: 1000,
+        })
+        .expect(422);
+      expect(refused.body.errorCode).toBe('CONTENT_TYPE_NOT_ALLOWED');
     });
   });
 });

@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
+  CopyObjectCommand,
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
@@ -360,6 +361,54 @@ export class S3StorageService extends StoragePort implements OnModuleDestroy {
       queueSize: UPLOAD_QUEUE_SIZE,
       leavePartsOnError: false,
     }).done();
+  }
+
+  async copyObject(input: {
+    from: ObjectLocation;
+    to: ObjectLocation;
+    contentType: string;
+    cacheControl?: string;
+  }): Promise<void> {
+    try {
+      await this.client.send(
+        new CopyObjectCommand({
+          Bucket: this.bucket(input.to.bucket),
+          Key: input.to.key,
+          // "bucket/key", with the key URL-encoded per segment (keys keep their slashes).
+          CopySource: `${this.bucket(input.from.bucket)}/${input.from.key
+            .split('/')
+            .map(encodeURIComponent)
+            .join('/')}`,
+          // Replace, not copy, the metadata: the copy gets its own type and caching.
+          MetadataDirective: 'REPLACE',
+          ContentType: input.contentType,
+          CacheControl:
+            input.cacheControl ?? defaultCacheControl(input.to.bucket),
+        }),
+      );
+    } catch (error) {
+      if (s3Code(error) === 'NoSuchKey' || s3Status(error) === 404) {
+        throw new ObjectNotFoundError(input.from.bucket, input.from.key);
+      }
+      throw error;
+    }
+  }
+
+  async presignGet(
+    input: ObjectLocation & { expiresInSeconds: number },
+  ): Promise<{ url: string; expiresAt: Date }> {
+    assertTtl(input.expiresInSeconds);
+    const signingDate = this.clock.now();
+    // The service's own client and endpoint: these URLs are for the worker's tools only.
+    const url = await getSignedUrl(
+      this.client,
+      new GetObjectCommand({
+        Bucket: this.bucket(input.bucket),
+        Key: input.key,
+      }),
+      { expiresIn: input.expiresInSeconds, signingDate },
+    );
+    return { url, expiresAt: addSeconds(signingDate, input.expiresInSeconds) };
   }
 
   async putFile(

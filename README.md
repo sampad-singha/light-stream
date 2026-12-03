@@ -258,7 +258,7 @@ Delivery guarantees:
 
 ### 7.3 Storage → Streaming (object events)
 
-- Source: storage event notifications delivered through a queue (today R2 → Cloudflare Queue, consumed by HTTP pull).
+- Source: storage event notifications delivered through a queue (today R2 → Cloudflare Queue, consumed by HTTP pull in the worker). Local dev runs with no event source (ADR 017).
 - Role: a **backup trigger for single PUTs only**. The complete call from Main is the primary trigger. Events never complete a multipart upload.
 - Handling: dedupe (inbox) → `confirmUpload` → acknowledge **only after the DB commit**.
 - The system must still be correct if this event source is turned off completely.
@@ -322,7 +322,7 @@ When you make a new decision, add an ADR in `docs/adr/` and, if it is significan
 | Database | PostgreSQL | — |
 | Job queue | BullMQ + Redis | SQS, RabbitMQ, pg-boss |
 | Object storage | Cloudflare R2 through an S3-compatible client | AWS S3, MinIO, GCS (S3 interop) |
-| Object events | R2 event notifications → Cloudflare Queue (HTTP pull) | S3 → SQS/EventBridge, MinIO notifications, polling only |
+| Object events (backup trigger) | R2 event notifications → Cloudflare Queue (HTTP pull) | S3 → SQS/EventBridge, or none (the complete call alone) |
 | Transcoder | FFmpeg / FFprobe (local child process) | Managed transcoding services |
 | Edge / CDN | Cloudflare Worker with the edge cache | CloudFront Functions, Fastly, Nginx `secure_link` |
 | Local dev | Docker Compose: PostgreSQL, Redis, MinIO | — |
@@ -353,13 +353,15 @@ Define the layout in one module. Main never sees or stores these keys.
 | Browser closes after upload, before any "complete" call | The session expires and is cleaned up; the user uploads again. (A single PUT may still be confirmed by its object event, the backup trigger.) |
 | Upload never happens | Session expires, the asset becomes `expired`, and any partial multipart upload is aborted |
 | The same object event arrives twice | The inbox drops the duplicate, so only one job runs |
-| A worker dies mid-transcode | The stalled job is re-queued and resumes from its last checkpoint or rendition |
+| A worker dies mid-transcode | The stalled job is re-queued once its lock expires and resumes from its last checkpoint or rendition (ADR 018) |
+| A job hangs | Its timeout aborts the work (child processes are killed) and the attempt fails with `PROCESSING_TIMEOUT`; it is retried if attempts remain |
 | Redis is flushed | The reconciler re-enqueues `queued`/`processing` assets from the DB |
 | A job keeps failing | After the final retry the asset is `failed` with an `errorCode`, Main is notified, and an admin can retry |
 | Main is down for hours | Webhooks retry. Dead events can be replayed, and Main's own reconciler can batch-get statuses. |
 | A token expires mid-video | The edge returns 403, the player renews through Main, and playback continues |
 | Main's DB save fails after the upload | The asset is never attached, so garbage collection deletes it after N days |
-| A disguised file (e.g. an executable renamed to `.pdf`) | Validation fails using the bytes, and the asset is `failed` with `UNSUPPORTED_FILE_TYPE` |
+| A disguised file (e.g. an executable renamed to `.pdf`) | Validation reads the bytes and fails on the first attempt: `TYPE_NOT_ALLOWED` for a known type that isn't allowed, `UNSUPPORTED_FILE_TYPE` for unknown bytes (ADR 019) |
+| A file declared with the wrong type (a PNG uploaded as JPEG) | Passes if the real type is allowed; `detectedContentType` records it, and delivery uses it |
 | A worker's disk is too small for a big source | Disk-based admission stops that worker taking the job, so another worker or a later retry does it |
 
 ---

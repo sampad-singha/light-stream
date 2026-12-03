@@ -68,6 +68,7 @@ describe('internal API (/internal/v1)', () => {
         version: 2,
         attached: false,
         errorCode: null,
+        detectedContentType: null,
         profileVersion: null,
         metadata: {},
         outputs: [{ kind: 'poster', profileVersion: 1 }],

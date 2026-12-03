@@ -6,6 +6,11 @@ export abstract class DomainError extends Error {
   abstract readonly code: string;
   /** Machine-readable facts for the caller (limits, missing parts…); exposed as `details`. */
   readonly details?: Readonly<Record<string, unknown>>;
+  /**
+   * `true`: retrying can't help, the input itself is the problem. A job failing with it
+   * fails on that attempt (`isPermanentFailure`, ADR 019).
+   */
+  readonly permanent?: boolean;
 
   constructor(message: string) {
     super(message);

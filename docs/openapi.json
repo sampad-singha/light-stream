@@ -1232,6 +1232,11 @@
             "description": "Set when status is failed",
             "type": "string"
           },
+          "detectedContentType": {
+            "nullable": true,
+            "description": "The real type, detected from the bytes during processing (null until then). Delivery uses it, not the type declared at upload",
+            "type": "string"
+          },
           "profileVersion": {
             "nullable": true,
             "type": "integer",
@@ -1241,7 +1246,7 @@
           "metadata": {
             "type": "object",
             "additionalProperties": {},
-            "description": "Duration, dimensions, page count…"
+            "description": "Facts found while processing: sizeBytes; images width and height; videos durationSeconds, width, height, codecs…"
           },
           "outputs": {
             "type": "array",
@@ -1257,6 +1262,8 @@
                     "thumbnail_strip",
                     "audio",
                     "document",
+                    "file",
+                    "image_original",
                     "image_variant"
                   ]
                 },
@@ -1293,6 +1300,7 @@
           "version",
           "attached",
           "errorCode",
+          "detectedContentType",
           "profileVersion",
           "metadata",
           "outputs",

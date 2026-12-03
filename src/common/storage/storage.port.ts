@@ -138,6 +138,27 @@ export abstract class StoragePort {
     },
   ): Promise<void>;
 
+  /**
+   * Copies an object inside storage, across buckets too, without the bytes passing through
+   * this process. The copy gets the given content type and `cacheControl` (default as in
+   * `putObject`). One request: at most 5 GiB. Throws `ObjectNotFoundError` when the source
+   * doesn't exist.
+   */
+  abstract copyObject(input: {
+    from: ObjectLocation;
+    to: ObjectLocation;
+    contentType: string;
+    cacheControl?: string;
+  }): Promise<void>;
+
+  /**
+   * A short-lived presigned GET for the service's own tools (ffprobe reads only the bytes it
+   * needs, with range requests). Signed for `STORAGE_ENDPOINT`. Never handed to clients.
+   */
+  abstract presignGet(
+    input: ObjectLocation & { expiresInSeconds: number },
+  ): Promise<{ url: string; expiresAt: Date }>;
+
   /** Same as `putObject`, streaming from a local file. */
   abstract putFile(
     input: ObjectLocation & {

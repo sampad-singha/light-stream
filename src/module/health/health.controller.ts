@@ -6,6 +6,7 @@ import { HealthCheckFilter } from './health-check.filter.js';
 import { DatabaseHealthIndicator } from './indicators/database.indicator.js';
 import { RedisHealthIndicator } from './indicators/redis.indicator.js';
 import { StorageHealthIndicator } from './indicators/storage.indicator.js';
+import { TranscoderHealthIndicator } from './indicators/transcoder.indicator.js';
 
 /** Probes for orchestrators and load balancers: public, and not part of Main's contract. */
 @Public()
@@ -18,6 +19,7 @@ export class HealthController {
     private readonly database: DatabaseHealthIndicator,
     private readonly redis: RedisHealthIndicator,
     private readonly storage: StorageHealthIndicator,
+    private readonly transcoder: TranscoderHealthIndicator,
   ) {}
 
   /** Liveness: the process is up. Never touches dependencies; restarting does not fix a database. */
@@ -26,7 +28,10 @@ export class HealthController {
     return { status: 'ok' };
   }
 
-  /** Readiness: hard dependencies are reachable. Answers 503 when any check fails. */
+  /**
+   * Readiness: hard dependencies are reachable. Answers 503 when any check fails. The
+   * worker also needs ffprobe (ADR 019).
+   */
   @Get('ready')
   @HealthCheck()
   ready() {
@@ -34,6 +39,9 @@ export class HealthController {
       () => this.database.isHealthy('database'),
       () => this.redis.isHealthy('redis'),
       () => this.storage.isHealthy('storage'),
+      ...(this.transcoder.applies
+        ? [() => this.transcoder.isHealthy('ffprobe')]
+        : []),
     ]);
   }
 }

@@ -10,6 +10,7 @@ import { HttpErrorFilter } from '../common/http/http-error.filter.js';
 import { createValidationPipe } from '../common/http/validation.pipe.js';
 import { AppConfigModule } from '../config/config.module.js';
 import { PrismaModule } from '../lib/database/prisma.module.js';
+import { JobsModule } from '../lib/jobs/jobs.module.js';
 import { RedisModule } from '../lib/redis/redis.module.js';
 import { StorageModule } from '../lib/storage/storage.module.js';
 import { AssetHttpModule } from '../module/asset/asset-http.module.js';
@@ -32,6 +33,7 @@ import { OpenApiModule } from './openapi/openapi.module.js';
     PrismaModule,
     RedisModule,
     StorageModule,
+    JobsModule,
     HealthModule,
     AssetModule,
     ReliabilityModule,

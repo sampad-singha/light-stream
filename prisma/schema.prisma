@@ -36,17 +36,19 @@ enum AssetStatus {
 }
 
 model Asset {
-  id             String      @id // ast_…
-  type           AssetType
-  status         AssetStatus
+  id                  String      @id // ast_…
+  type                AssetType
+  status              AssetStatus
   /// Optimistic concurrency: incremented on every status change.
-  version        Int
-  metadata       Json        @default("{}")
-  errorCode      String?     @map("error_code")
-  attached       Boolean     @default(false)
-  profileVersion Int?        @map("profile_version")
-  createdAt      DateTime    @map("created_at") @db.Timestamptz(3)
-  updatedAt      DateTime    @map("updated_at") @db.Timestamptz(3)
+  version             Int
+  metadata            Json        @default("{}")
+  /// The real type, from the bytes (Task 8); delivery uses it, never the declared type.
+  detectedContentType String?     @map("detected_content_type")
+  errorCode           String?     @map("error_code")
+  attached            Boolean     @default(false)
+  profileVersion      Int?        @map("profile_version")
+  createdAt           DateTime    @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime    @map("updated_at") @db.Timestamptz(3)
 
   uploadSession  UploadSession?
   processingJobs ProcessingJob[]
@@ -163,6 +165,8 @@ enum AssetOutputKind {
   thumbnail_strip
   audio
   document
+  file
+  image_original
   image_variant
 
   @@map("asset_output_kind")
@@ -227,6 +231,8 @@ model InboxMessage {
   processedAt DateTime? @map("processed_at") @db.Timestamptz(3)
 
   @@id([source, messageId])
+  // Retention purge (INBOX_RETENTION_DAYS).
+  @@index([receivedAt])
   @@map("inbox_messages")
 }
 
@@ -237,7 +243,7 @@ model InboxMessage {
 model IdempotencyRecord {
   /// SHA-256 (hex) of the package's full key over its UTF-16 code units: fixed size whatever
   /// the key's length, and exact (two different strings never share a hash in practice).
-  keyHash     String    @id @map("key_hash")
+  keyHash     String   @id @map("key_hash")
   /// Fencing token of the attempt holding the lock; null once completed.
   owner       String?
   /// SHA-256 of scope, method, URL and body, as computed by the package.
@@ -245,8 +251,8 @@ model IdempotencyRecord {
   /// The stored response as JSON text (jsonb can't hold the NUL character, U+0000); null while locked.
   response    String?
   /// Lock expiry while locked; replay expiry once completed.
-  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(3)
-  createdAt   DateTime  @map("created_at") @db.Timestamptz(3)
+  expiresAt   DateTime @map("expires_at") @db.Timestamptz(3)
+  createdAt   DateTime @map("created_at") @db.Timestamptz(3)
 
   // Purge of expired rows.
   @@index([expiresAt])

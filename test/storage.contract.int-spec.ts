@@ -433,6 +433,89 @@ describe('StoragePort contract', () => {
       ).rejects.toBeInstanceOf(InvalidStorageRequestError);
     });
 
+    it('copies an object across buckets inside storage, with its own type and caching', async () => {
+      const from = { bucket: 'originals' as const, key: key('copy/source') };
+      const body = randomBytes(64 * 1024);
+      await storage.putObject({
+        ...from,
+        body,
+        contentType: 'application/octet-stream',
+      });
+      const to = {
+        bucket: 'outputs' as const,
+        key: key('copy/file/My File.pdf'),
+      };
+
+      await storage.copyObject({ from, to, contentType: 'application/pdf' });
+
+      expect(await storage.headObject(to)).toMatchObject({
+        sizeBytes: body.length,
+        contentType: 'application/pdf',
+        cacheControl: IMMUTABLE_CACHE_CONTROL,
+      });
+      expect(sha256(await readAll(await storage.getObjectStream(to)))).toBe(
+        sha256(body),
+      );
+      // The source is untouched.
+      expect(await storage.headObject(from)).toMatchObject({
+        contentType: 'application/octet-stream',
+        cacheControl: PRIVATE_CACHE_CONTROL,
+      });
+    });
+
+    it('copies again over an existing copy (idempotent), and refuses a missing source', async () => {
+      const from = { bucket: 'originals' as const, key: key('copy/again') };
+      const to = { bucket: 'outputs' as const, key: key('copy/again-out') };
+      await storage.putObject({
+        ...from,
+        body: 'v1',
+        contentType: 'text/plain',
+      });
+      await storage.copyObject({ from, to, contentType: 'text/plain' });
+      await storage.copyObject({
+        from,
+        to,
+        contentType: 'text/plain',
+        cacheControl: 'public, max-age=60',
+      });
+
+      expect(await storage.headObject(to)).toMatchObject({
+        sizeBytes: 2,
+        cacheControl: 'public, max-age=60',
+      });
+      await expect(
+        storage.copyObject({
+          from: { bucket: 'originals', key: key('copy/missing') },
+          to,
+          contentType: 'text/plain',
+        }),
+      ).rejects.toBeInstanceOf(ObjectNotFoundError);
+    });
+
+    it('presigns a GET that reads the object and byte ranges of it', async () => {
+      const loc = { bucket: 'originals' as const, key: key('presign/get.bin') };
+      await storage.putObject({
+        ...loc,
+        body: '0123456789',
+        contentType: 'application/octet-stream',
+      });
+
+      const { url, expiresAt } = await storage.presignGet({
+        ...loc,
+        expiresInSeconds: 60,
+      });
+
+      expect(expiresAt.getTime()).toBeGreaterThan(Date.now());
+      const whole = await fetch(url);
+      expect(await whole.text()).toBe('0123456789');
+      const range = await fetch(url, { headers: { Range: 'bytes=3-5' } });
+      expect(range.status).toBe(206);
+      expect(await range.text()).toBe('345');
+      await expect(
+        storage.presignGet({ ...loc, expiresInSeconds: 0 }),
+      ).rejects.toBeInstanceOf(InvalidStorageRequestError);
+    });
+
     it('lists by prefix with sizes', async () => {
       await storage.putObject({
         bucket: 'outputs',

@@ -49,6 +49,7 @@ describe('AssetRepository (Prisma)', () => {
       status: 'pending_upload',
       version: 1,
       metadata: {},
+      detectedContentType: null,
       errorCode: null,
       attached: false,
       profileVersion: null,

@@ -1,0 +1,89 @@
+/**
+ * Background jobs (ADR 018). One queue per workload, so a video backlog never holds up
+ * documents. Webhooks get their own queue and retry policy in Task 11.
+ */
+export const JOB_QUEUES = [
+  'video',
+  'document',
+  'image',
+  'maintenance',
+] as const;
+export type JobQueueName = (typeof JOB_QUEUES)[number];
+
+export type JobPayload = Readonly<Record<string, unknown>>;
+
+export interface JobToEnqueue {
+  queue: JobQueueName;
+  /**
+   * Unique and stable for the work it stands for (for processing, the `ProcessingJob` id).
+   * Enqueueing an id the queue still holds, in any state, does nothing.
+   */
+  id: string;
+  /** What to do; consumers dispatch on it. */
+  type: string;
+  /** Only "do X for Y": the database holds the state (plan rule 2). */
+  payload: JobPayload;
+}
+
+/** Port: puts jobs on queues. Both runtimes use it. */
+export abstract class JobQueue {
+  /** Resolves once the queue holds the job (or already held it). */
+  abstract enqueue(job: JobToEnqueue): Promise<void>;
+}
+
+/** A job as handed to a consumer. */
+export interface JobInfo {
+  id: string;
+  queue: JobQueueName;
+  type: string;
+  payload: JobPayload;
+  /** 1-based. A run a dead worker interrupted is repeated under the same number. */
+  attempt: number;
+  maxAttempts: number;
+}
+
+/** One attempt of a job. */
+export interface JobRun extends JobInfo {
+  /**
+   * Aborted when the attempt times out or the worker shuts down. The work must stop when it
+   * fires: pass it to child processes (`spawn(..., { signal })`), streams and requests.
+   */
+  signal: AbortSignal;
+}
+
+export interface JobConsumer {
+  /**
+   * Runs one attempt. Throwing fails it; the queue retries it per the queue's policy, unless
+   * the error is permanent (`isPermanentFailure`): then the job fails on this attempt.
+   */
+  run(job: JobRun): Promise<void>;
+  /**
+   * An attempt failed. `final`: the job won't run again (no attempt left, a permanent error,
+   * or interrupted too often). Called before the queue records the failure whenever the worker is alive to do
+   * so, so the database learns first; must be idempotent.
+   */
+  failed(
+    job: JobInfo,
+    failure: { error: unknown; final: boolean },
+  ): Promise<void>;
+  /**
+   * The worker shut down before the attempt finished. The job went back to its queue without
+   * using an attempt, and runs again on any worker.
+   */
+  released(job: JobInfo): Promise<void>;
+}
+
+/** A running consumer of one queue. */
+export interface JobConsumption {
+  /**
+   * Stops taking jobs, lets running ones finish within the shutdown grace, then stops and
+   * releases the rest.
+   */
+  close(): Promise<void>;
+}
+
+/** Port: runs consumers. Only the worker runtime calls it. */
+export abstract class JobWorkers {
+  /** Starts consuming `queue` in this process, at the queue's configured concurrency. */
+  abstract consume(queue: JobQueueName, consumer: JobConsumer): JobConsumption;
+}

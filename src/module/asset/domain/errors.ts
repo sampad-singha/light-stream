@@ -166,3 +166,109 @@ export class UploadRequestMismatchError extends DomainError {
     );
   }
 }
+
+// ── Processing: the file itself is the problem (permanent: no retry, ADR 019) ─────
+
+/** The bytes match no format the service knows (not even text). */
+export class UnsupportedFileTypeError extends DomainError {
+  readonly code = 'UNSUPPORTED_FILE_TYPE';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, reason = 'the bytes match no known file type') {
+    super(`Asset ${assetId}: ${reason}`);
+    this.details = { reason };
+  }
+}
+
+/** The real type, from the bytes, isn't allowed for the asset type. */
+export class TypeNotAllowedError extends DomainError {
+  readonly code = 'TYPE_NOT_ALLOWED';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(
+    assetId: string,
+    assetType: string,
+    detectedContentType: string,
+    allowedContentTypes: readonly string[],
+  ) {
+    super(
+      `Asset ${assetId}: the file is ${detectedContentType}, which is not allowed for ${assetType} assets`,
+    );
+    this.details = {
+      assetType,
+      detectedContentType,
+      allowedContentTypes: [...allowedContentTypes],
+    };
+  }
+}
+
+/** Storage holds a different number of bytes than the upload verified (it was replaced). */
+export class SizeMismatchError extends DomainError {
+  readonly code = 'SIZE_MISMATCH';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, expectedBytes: number, actualBytes: number) {
+    super(
+      `Asset ${assetId}: storage holds ${actualBytes} bytes; the upload had ${expectedBytes}`,
+    );
+    this.details = { expectedBytes, actualBytes };
+  }
+}
+
+/** Over the asset type's size limit. */
+export class FileTooLargeError extends DomainError {
+  readonly code = 'FILE_TOO_LARGE';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, sizeBytes: number, maxSizeBytes: number) {
+    super(
+      `Asset ${assetId}: ${sizeBytes} bytes is over the ${maxSizeBytes}-byte limit`,
+    );
+    this.details = { sizeBytes, maxSizeBytes };
+  }
+}
+
+/** A recognised format that can't be read: a damaged container, header or stream. */
+export class CorruptFileError extends DomainError {
+  readonly code = 'CORRUPT_FILE';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, reason: string) {
+    super(`Asset ${assetId}: the file is damaged or unreadable: ${reason}`);
+    this.details = { reason };
+  }
+}
+
+/** An Office document carrying VBA macros. */
+export class MacroEnabledDocumentError extends DomainError {
+  readonly code = 'MACRO_ENABLED_DOCUMENT';
+  readonly permanent = true;
+
+  constructor(assetId: string) {
+    super(`Asset ${assetId}: documents with macros are not accepted`);
+  }
+}
+
+/** An image with more pixels than allowed. */
+export class ImageDimensionsTooLargeError extends DomainError {
+  readonly code = 'IMAGE_DIMENSIONS_TOO_LARGE';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(
+    assetId: string,
+    width: number,
+    height: number,
+    maxPixels: number,
+  ) {
+    super(
+      `Asset ${assetId}: ${width}×${height} is over the ${maxPixels}-pixel limit`,
+    );
+    this.details = { width, height, maxPixels };
+  }
+}

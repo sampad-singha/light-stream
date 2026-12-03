@@ -6,6 +6,7 @@ import { HealthController } from './health.controller.js';
 import { DatabaseHealthIndicator } from './indicators/database.indicator.js';
 import { RedisHealthIndicator } from './indicators/redis.indicator.js';
 import { StorageHealthIndicator } from './indicators/storage.indicator.js';
+import { TranscoderHealthIndicator } from './indicators/transcoder.indicator.js';
 
 /** `/health/live` and `/health/ready`, served by both the api and the worker process. */
 @Module({
@@ -25,6 +26,7 @@ import { StorageHealthIndicator } from './indicators/storage.indicator.js';
     DatabaseHealthIndicator,
     RedisHealthIndicator,
     StorageHealthIndicator,
+    TranscoderHealthIndicator,
   ],
 })
 export class HealthModule {}

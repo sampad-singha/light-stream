@@ -11,7 +11,10 @@ and the reasons behind decisions are in [docs/adr/](docs/adr/).
 | 3 | Task 3 — Storage abstraction | Done (2026-11-28) |
 | 4 | Task 4 — Internal API and service-to-service authentication | Done (2026-11-29) |
 | 5 | Task 5 — Upload sessions | Done (2026-11-29) |
-| 6 | Task 6 — Upload detection through object events (now: backup trigger for single PUT) | Next |
+| 6 | Task 6 — Object events (backup trigger for uploads) | Done (2026-12-01) |
+| 7 | Task 7 — Job queue infrastructure | Done (2026-12-01) |
+| 8 | Task 8 — Validation and metadata pipeline (all file types) | Done (2026-12-02) |
+| 9 | Task 9 — Video transcoding | Next |
 
 **Work needed on Main's side** is tracked in [its own section](#work-needed-on-mains-side) below.
 
@@ -642,13 +645,455 @@ The direct-to-storage pattern: the browser triggers completion, and the server c
 - **Replayed URLs may be expired.** A replayed create response carries its original URL, which may have expired. Main renews it with `…/url` or `…/parts`.
 - **Retries re-sign single PUTs.** A retry that re-runs the handler (after a crash, or once the 24 h idempotency record expired) returns a newly signed single-PUT URL. Same asset, session and expiry.
 - **Video types are a guess.** The allowed video types default to `video/*`; your answer didn't list types for video.
-- **Not committed, CI not run.** Phases 4 and 5 aren't committed yet.
+- **Not committed, CI not run.** Phases 4 and 5 weren't committed at the time; they were committed afterwards as `5b3f825` ("Task 5").
 
 ### Open questions for Phase 6 (object events, now the backup trigger for single PUT)
 1. **Event source locally:** MinIO bucket notifications (webhook or AMQP into the worker), or only the Cloudflare Queue adapter, tested with a fake source?
 2. **Cloudflare Queue pull:** batch size, visibility timeout, and retry and dead-letter settings for the consumer. Should these be config values?
 3. **Multipart events:** should an "object created" event for a completed multipart object (our own CompleteMultipartUpload) be ignored, or confirm idempotently like a single PUT? Suggestion: confirm idempotently. It's harmless, and it covers a crash between storage completion and the DB commit.
 4. **Inbox retention:** how long to keep `InboxMessage` rows for dedupe. Suggestion: 7 days, purged in Task 14.
+
+---
+
+## Phase 6 — Object events (backup trigger for uploads)
+
+**Completed:** 2026-12-01 · **Plan task:** 6 · **Milestone:** M2 (Uploads work), in progress
+
+### Answers that shaped this phase
+- **No MinIO notification adapter.** Sources:
+  - `none` (default; the complete call is the primary trigger)
+  - `cloudflare-queue` (HTTP pull)
+  - an in-memory fake for tests
+- **Tests:**
+  - (a) the fake source with the real use case
+  - (b) the Cloudflare adapter with mocked HTTP
+  - (c) an opt-in live test against R2 and a queue, skipped without credentials
+- **Infra to document:**
+  - an object-create rule on the `originals/` prefix only
+  - a Queues token
+  - max retries 5, and a DLQ with no automatic consumer
+- **Consumer (config):** batch 10, visibility timeout 60 s, 5 s poll interval when the queue isn't full, an immediate re-poll after a full batch, and an on/off switch. Worker only.
+- **Handling:**
+  - success → ack after the DB commit
+  - transient → no ack
+  - unknown key → ack + warn
+  - already confirmed → ack
+  - malformed → ack + error
+- **Multipart events** confirm idempotently.
+- **Inbox retention:** 7 days (config). It must be longer than the queue's message retention, checked at startup.
+
+### Delivered
+
+**Port and adapters**
+- `ObjectEventSource` port (`src/common/object-events/`):
+  - `receive(max)` returns leased messages: `event` (`object-created` or `other`, with key, size, ETag and time) or `malformed`
+  - `acknowledge(receipts)`
+  - `ObjectEventSourceError` for transient failures
+- `ObjectEventsModule` (`src/lib/object-events/`, global, worker only) picks the adapter by `OBJECT_EVENTS_SOURCE`.
+  - `NoObjectEventSource`
+  - `CloudflareQueueObjectEventSource`:
+    - `POST …/messages/pull` (`batch_size`, `visibility_timeout_ms`) and `POST …/messages/ack` (`acks[].lease_id`), with a Bearer token and a 10 s timeout
+    - Bodies are decoded per `CF-Content-Type` (base64 for json and bytes, plain for text) and validated as R2 notifications.
+    - `PutObject`, `CopyObject` and `CompleteMultipartUpload` count as object-created.
+    - Every HTTP, API or shape failure is an `ObjectEventSourceError`.
+- The formats were checked against the current Cloudflare docs: the pull and ack API references, the R2 event notification format, and the wrangler commands.
+
+**Handling and consumption** (`src/module/asset/`)
+- **`HandleObjectEvent`** (application):
+  1. Malformed or non-create messages become outcomes.
+  2. The inbox is checked: a processed message is a duplicate. Otherwise the message is recorded.
+  3. The session is found by object key. Then: no session → `not_an_upload`; a completed session → `already_confirmed`; otherwise `ConfirmUpload` (both modes) → `confirmed`.
+  4. A `DomainError` → `refused`. Anything else is rethrown (transient).
+  5. The message is marked processed only after an outcome.
+- **`ObjectEventConsumer`** (interfaces; `AssetEventsModule`, imported by `WorkerModule` only):
+  - The poll loop acknowledges handled messages after the batch, so every ack follows its commit. Each outcome is logged at the agreed level.
+  - A full batch re-polls at once; otherwise it waits the poll interval, which shutdown interrupts. A failed poll is logged and retried.
+  - It starts only when the source isn't `none` and `OBJECT_EVENTS_CONSUMER_ENABLED` is on.
+- The worker now also has `UploadModule`, through `AssetEventsModule`.
+
+**Inbox** (`src/module/reliability/`)
+- `InboxRepository.wasProcessed`.
+- `PurgeExpiredInboxMessages` deletes by `received_at` in batches, with `TODO(Task 14)` to schedule it.
+- Migration `20261201120000_inbox_received_at_index`.
+
+**Config:** `OBJECT_EVENTS_*`, `CLOUDFLARE_*` and `INBOX_RETENTION_DAYS`.
+- The Cloudflare id, queue and token are required for `cloudflare-queue`.
+- The batch size must be 1–100, and the visibility timeout at most 12 h.
+- With `cloudflare-queue`, the service refuses to start unless the inbox retention is longer than `CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS`, which mirrors the queue's setting (default 4 days).
+
+**Tooling:** `npm run test:r2-events`, with its own config (`vitest.config.r2-events.ts`), skipped unless the `E2E_*` credentials are set.
+
+### Decisions recorded
+- [ADR 017](docs/adr/017-object-events-backup-trigger.md): sources, message handling, the worker-only consumer, queue config and the inbox rules.
+- [docs/object-events.md](docs/object-events.md): the Cloudflare setup (queues, retention, HTTP pull consumer with retries and DLQ, the notification rule on `originals/`, the token), the config reference, and the live test.
+- Plan Task 6 and the swap map, README §7.3 and §10, `docs/storage-providers.md`, `.env.example` and `CLAUDE.md` (`*EventsModule`s are worker only; `test:r2-events`) are updated.
+
+### Verification
+- `npm test`: 333 of 333 pass, including:
+  - 15 Cloudflare adapter tests against a local fake of the HTTP API:
+    - the exact pull and ack requests (path, Bearer token, `batch_size`, `visibility_timeout_ms`, `acks[].lease_id`)
+    - R2 `PutObject`, `CompleteMultipartUpload`, `CopyObject` and `DeleteObject` bodies, base64 and text
+    - malformed bodies, with their receipts kept
+    - redelivery with `attempts` counted
+    - nothing sent for an empty ack
+    - 403 with API errors, `success: false` on a 200, a 502 HTML page, an unexpected shape, an unreachable API, missing credentials
+  - the config rules
+- `npm run test:int`: 161 of 161 pass, including 15 object-event tests on the real worker module (fake source, PostgreSQL, MinIO):
+  - a single PUT confirmed from its event alone (`queued`, one job, two events, inbox processed)
+  - **the ack happens after the commit:** the asset is already `queued` when `acknowledge` runs
+  - a redelivered message → duplicate; a second notification → already confirmed; one job
+  - the complete call first, then the event → acked, nothing changes
+  - unknown keys → acked + warn; malformed → acked + error; `DeleteObject` → acked, ignored; a size mismatch → acked + warn (`UPLOAD_SIZE_MISMATCH`), asset untouched
+  - **transient failure** (storage down once): not acked, inbox unprocessed; redelivered → confirmed
+  - **retry limit:** a message failing every time reaches the dead-letter list after 5 attempts
+  - a **multipart object completed in storage, with the DB commit lost** → the event confirms it
+  - **loop:** a full batch re-polls at once, a partial one waits, `stop()` returns within 1 s despite a 10 s interval; a failed poll is logged and polling continues
+  - the default source `none` doesn't start the consumer; `ApiModule` has neither the consumer nor the source
+  - plus `wasProcessed` and the inbox purge (only rows older than 7 days are deleted, in batches)
+- `npm run test:storage`: 31 of 31 pass.
+- `npm run test:r2-events`: skipped (no credentials). It has **not run** against Cloudflare yet.
+- Lint (0 warnings), build, Prettier, `tsc`, `openapi:check` and the migration drift check are clean.
+- The compiled worker boots: readiness 200, and "Object event consumer is off (source: none)".
+
+### Known gaps
+- **Not run against real Cloudflare.** The live test needs your dev bucket, queue and token. Until then the R2 message format rests on the docs: the key's encoding (raw or URL-encoded) isn't documented, and our keys need neither.
+- **The DLQ isn't watched by the app.** Its backlog needs an alert (the Cloudflare dashboard now; app metrics in Task 15).
+- **Pull consumers and the DLQ:** Cloudflare's pull-consumer page doesn't mention it, while the consumer API and `wrangler` support it. Confirm once that a message failing 5 times lands in the DLQ.
+- **Two settings to keep in sync:** `CLOUDFLARE_QUEUE_MESSAGE_RETENTION_SECONDS` mirrors the queue's retention; the app doesn't read the queue's real setting.
+- **Not scheduled yet:** the inbox purge (Task 14).
+- **Jobs still aren't enqueued** after confirmation (Task 7).
+- **The bucket isn't checked:** events are matched by object key only. The notification rule is on the originals bucket, and only upload sessions own `originals/` keys.
+
+### Open questions for Phase 7 (job queue infrastructure)
+1. **Retry policy per queue:** max attempts, backoff base and cap with jitter, and a hard timeout per job. Suggestion:
+   - video: 3 attempts, 2 h timeout
+   - document and image: 5 attempts, 10 min
+   - maintenance: 3 attempts, 15 min
+   - backoff 30 s doubling to at most 30 min, ±20 % jitter
+2. **Concurrency per worker:** suggestion video 1, document 4, image 4, maintenance 1. Webhooks come in Task 11.
+3. **Enqueue after commit:** enqueue directly after `ConfirmUpload` commits (simple; a lost enqueue is caught by the Task 14 reconciler), or relay from the outbox's `asset.queued` events?
+4. **Job ids:** use the `ProcessingJob` row id (`job_…`) as the BullMQ job id, making the attempt group one processing job? A later admin retry would create a new `ProcessingJob`.
+5. **Retention in Redis:** how long to keep completed and failed jobs (suggestion: completed 1 day, failed 14 days), and Redis persistence (AOF) in production?
+6. **Before pipelines exist (Task 8):** may Task 7 ship a placeholder handler per pipeline (moves the asset to `processing`, then fails or succeeds on demand in tests), so the retry and final-failure paths can be proven end to end?
+
+## Phase 7 — Job queue infrastructure
+
+**Completed:** 2026-12-01 · **Plan task:** 7 · **Milestone:** M2 (Uploads work), complete
+
+### Answers that shaped this phase
+- **Retries and timeouts per queue (config):**
+  - video: 3 attempts, 2 h
+  - document and image: 5 attempts, 10 min
+  - maintenance: 3 attempts, 15 min
+  - webhooks: their own policy in Task 11
+  - backoff 30 s doubling to at most 30 min, ±20 % jitter
+- **The timeout must stop the work** (kill the child process), not only mark the job failed. Check whether BullMQ supports timeouts natively; otherwise implement them in the handler wrapper.
+- **Concurrency per worker (config):** video 1 (scale by adding workers), document 4, image 4, maintenance 1.
+- **Enqueue directly after `ConfirmUpload` commits**, not through the outbox. The reconciler (Task 14) recovers a lost enqueue. The outbox stays for events to Main.
+- **Job id = `ProcessingJob` id.**
+  - A duplicate enqueue is a no-op.
+  - An admin retry creates a new row.
+  - The reconciler decides from the DB, not Redis.
+- **Redis:**
+  - completed jobs kept 1 day, failed 14 days (config)
+  - production: AOF with `appendfsync everysec`, and `maxmemory-policy noeviction`, both documented
+  - a startup warning when the policy isn't `noeviction`
+  - AOF in Compose too
+- **Test-only handlers** (succeed, fail N times, always fail, hang until timeout) prove the behaviour. Production registers none: until Task 8, real jobs wait in the queue.
+
+### Delivered
+
+**Port and adapter**
+- Ports in `src/common/jobs/`:
+  - `JobQueue.enqueue` (both runtimes)
+  - `JobWorkers.consume` (worker only)
+  - `JobConsumer` (`run` with an `AbortSignal`, `failed`, `released`)
+  - errors `JobTimeoutError` (`PROCESSING_TIMEOUT`) and `JobInterruptedError` (`PROCESSING_INTERRUPTED`)
+- `retryDelayMs`: exponential, capped, ±jitter, never above the cap.
+- `runAbortable`: the timeout. The work's signal aborts at the timeout or on shutdown; the wrapper waits `JOB_ABORT_GRACE` for the work to stop, then gives up and logs it.
+- **BullMQ 6.7.10** (`src/lib/jobs/`, global `JobsModule`, both runtimes). Checked in its source: **it has no job timeout**, only a cancellation signal for processors, so the wrapper above provides one.
+  - Producer: the job id is the `ProcessingJob` id, attempts and the backoff type are set per job, and an enqueue fails after `JOB_ENQUEUE_TIMEOUT` (5 s) when Redis can't be reached. BullMQ itself waits for a first connection forever.
+  - Workers, one per consumed queue, at the queue's concurrency:
+    - the custom backoff
+    - lock and stalled check (dead workers' jobs are taken over)
+    - retention of finished jobs
+  - Every attempt runs inside the timeout wrapper.
+  - **Failures are reported to the consumer before BullMQ records them** (database first). The `failed` event is only a backstop.
+  - **Stall limit:** a job interrupted more than `JOB_MAX_STALLED_COUNT` times is failed by our own check, database first; BullMQ's limit sits one higher.
+  - **Shutdown:** running jobs get `JOB_SHUTDOWN_GRACE`. Then they are aborted and moved back to `wait` without using an attempt.
+- `RedisMemoryPolicyCheck`: both runtimes warn at startup when `maxmemory-policy` isn't `noeviction`. It reads `INFO memory`, works on managed Redis, and waits for the connection.
+
+**Processing** (`src/module/asset/`)
+- **Domain:** `ProcessingJob` gains `retryLater` (back to `queued` with the attempt's errorCode) and `release`. `succeeded` and `failed` are now final: an admin retry is a new row. `fail` is also allowed from `queued`.
+- **Queues:** `PIPELINE_QUEUES` maps video, document and image to their own queues; generic files run on `document`.
+- **Use cases:**
+  - `EnqueueProcessing` (`ProcessingModule`, both runtimes): enqueues the asset's latest job only if it is `queued` in the DB.
+  - `RunProcessingJob`:
+    1. In one transaction: start the job, and move the asset to `processing` on the first attempt.
+    2. Run the handler.
+    3. Mark the job `succeeded`. The handler, not this, sets `ready` (Task 8).
+    - It skips finished or deleted jobs, and fails a job whose asset changed meanwhile with `ASSET_NOT_PROCESSABLE`.
+  - `RecordProcessingFailure`: a failed attempt leaves the job `queued` with its errorCode. The last one sets the job and the asset to `failed`, with the outbox event `asset.processing.failed`. The errorCode is the `DomainError`'s code, else `PROCESSING_FAILED`.
+  - `ReleaseProcessingJob`: on shutdown hand-back, the job is `queued` again.
+- **`ProcessingJobConsumer`** (`AssetJobsModule`, worker only):
+  - It consumes a queue only when every pipeline routed to it has a handler. **Production registers none**, so jobs wait.
+  - It logs each failed attempt (warn) and each final failure (error).
+  - It stops in `onModuleDestroy`, before Prisma disconnects.
+- **`ConfirmUpload` enqueues after its commit,** and every repeated call ensures the job is enqueued. A failed enqueue fails the call, so Main's retry, or the redelivered object event, repairs it.
+- **Fix from Phase 6:** the object-event consumer also stops in `onModuleDestroy`. It stopped in `onApplicationShutdown`, which Nest runs after Prisma has disconnected.
+
+**Config:** `JOB_*`, with a duration parser (`30s`, `2h`; a unit is required).
+- Per queue: attempts, timeout and concurrency.
+- Backoff: base, max and jitter, with base ≤ max checked.
+- Retention, lock, stalled interval, stall limit, abort and shutdown graces, enqueue timeout, prefix, and the consumers switch.
+
+**Infra and tests**
+- **Compose Redis:** `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction`.
+- **Integration tests use a separate Redis database** (`TEST_REDIS_URL`, default `REDIS_URL` with database 15; the dev database is refused) and the prefix `streaming-test`, cleared at start and between tests.
+- **The killed-worker test compiles a small harness** (`test/support/job-worker-process.ts`) with `tsc` into `node_modules/.cache/` and runs it as a real separate process.
+
+### Decisions recorded
+- [ADR 018](docs/adr/018-job-queue.md): the ports and BullMQ, job ids, enqueue after commit, the retry policy, timeouts that stop the work, dead workers and the stall limit, failures recorded database first, the runner, shutdown hand-back, and Redis settings.
+- [docs/job-queue.md](docs/job-queue.md): the Redis settings per environment (self-hosted and managed), the config reference, the orchestrator grace period (above `JOB_SHUTDOWN_GRACE + JOB_ABORT_GRACE`, 50 s by default), and how to inspect jobs.
+- Also updated:
+  - plan Task 7: the new job id scheme replaces `{assetId}:{pipeline}:{attempt-group}`
+  - plan Task 9: rendition job ids, and a duration-based timeout
+  - plan Task 14: the reconciler decides from the DB
+  - README §12, `.env.example`
+  - `CLAUDE.md`: `*JobsModule`s are worker only, handlers pass on their signal, and the test Redis
+
+### Verification
+- `npm test`: 391 of 391 pass. New:
+  - the backoff
+  - `runAbortable`, including a real child process killed at the timeout
+  - the duration parser and `JOB_*` config
+  - the `ProcessingJob` transitions
+  - the queue mapping and errorCodes
+  - the Redis policy check (quiet for `noeviction`, warns otherwise, survives `NOPERM`, waits for the connection)
+- `npm run test:int`: 177 of 177 pass, including 16 job-queue tests on the real worker module (BullMQ, Redis, PostgreSQL, MinIO, test-only handlers):
+  - **Enqueueing:**
+    - confirming an upload enqueues one BullMQ job under the `ProcessingJob` id
+    - a repeated complete call, or a direct duplicate add, changes nothing, and the job runs once
+    - a failed enqueue fails the complete call, while the DB stays `queued`; the retry enqueues
+    - an unreachable Redis fails the enqueue within the timeout
+  - **Running:**
+    - success: the asset is `processing`, the job `succeeded`, one outbox event
+    - generic files run on the document queue
+    - **retries with backoff:** fail twice, then succeed on attempt 3, with measured gaps of at least 160 ms and 320 ms
+    - **final failure:** the asset is `failed` with `TEST_BROKEN` and the outbox event `asset.processing.failed`. **The DB was updated while BullMQ still held the job active.** The failed job is kept with its reason.
+    - an error without a code → `PROCESSING_FAILED`
+    - **timeout:** two attempts, each child process killed, then `PROCESSING_TIMEOUT`
+    - **stall limit** → `PROCESSING_INTERRUPTED`, the handler never runs
+    - an asset changed while its job waited → `ASSET_NOT_PROCESSABLE`, asset untouched
+    - **shutdown:** a running job is aborted within 3 s and handed back (`wait`, 0 attempts made); it later runs as attempt 1 again
+  - **A worker killed mid-job:** a real separate worker process takes the job and is killed with SIGKILL. Another worker takes the job over once the lock expires: same attempt number, `stalledCounter` 1, `succeeded`.
+  - **Production wiring:** no handlers, so no queue is consumed; the api has no consumer.
+- `npm run test:storage`: 31 of 31 pass. `npm run test:r2-events`: skipped (no credentials).
+- Lint (0 warnings), Prettier, `tsc`, build and `openapi:check` are clean. No schema change in this phase.
+- **Both compiled runtimes boot** (readiness 200). The worker logs that each processing queue waits for its handler. There's no eviction warning, since the Compose Redis is `noeviction`.
+
+### Known gaps
+- **Nothing processes jobs yet.** Pipeline handlers come in Task 8. Until then, jobs from uploads (dev included) wait in Redis.
+- **The reconciler isn't built yet** (Task 14). Until then, a crash between the commit and the enqueue leaves a `queued` job with nothing in Redis. Only a repeated complete call repairs it.
+- **When recording a final failure fails** (DB down), BullMQ still fails the job, and the `failed` event retries the recording once. If that fails too, the DB keeps the job `running` or `queued` while Redis has it failed under the same id. Task 14 must handle that from the DB, with a new job row.
+- **A handler that ignores its abort signal** keeps running after `JOB_ABORT_GRACE`. This is logged at error. In theory it could then mark a retried job `succeeded`. Handlers must pass the signal on (`CLAUDE.md`).
+- **No way to mark a failure as not worth retrying.** A disguised file (Task 8) would be retried 5 times. Add this in Task 8.
+- **Two attempt counts that differ:** `ProcessingJob.attempts` counts every start, including runs a dead worker interrupted; BullMQ's `attemptsMade` counts failures.
+- **Pruning of finished jobs is best-effort:** BullMQ prunes only when another job finishes.
+- **Nest's config module writes parsed values back to `process.env`** (durations in ms, without a unit). Anything that spawns the app from inside it must not pass those on; the killed-worker test strips them.
+- **No queue metrics or alerts** (depth, age, failures): Task 15.
+
+### Open questions for Phase 8 (validation and metadata pipeline)
+1. **Failures not worth retrying:** should a disguised file (`UNSUPPORTED_FILE_TYPE`), a size mismatch, or a type not allowed fail on the **first** attempt instead of using all 5? I'd add a "permanent" flag on such domain errors, which the adapter maps to BullMQ's unrecoverable error.
+2. **Detecting the real type:** use the `file-type` package (magic bytes, maintained, MIT), or our own small signature table? DOCX and PPTX are ZIP files, so telling them apart from any ZIP means reading `[Content_Types].xml` inside it.
+3. **Declared vs detected type:** when the bytes are, say, a PNG but the upload declared JPEG, should the asset fail with a new code such as `CONTENT_TYPE_MISMATCH`, or pass whenever the detected type is allowed for the asset type?
+4. **Metadata:**
+   - PDF page count, and DOCX/PPTX page or slide counts from `docProps/app.xml`: worth it now, or skip?
+   - Image dimensions from the header only (e.g. `image-size`, no full download)?
+5. **Image variants** (behind a feature flag):
+   - On or off by default?
+   - Which widths and format (e.g. 320/640/1280 WebP)?
+   - May I add `sharp` (a native dependency) to the worker?
+6. **Generic files:** after the size and type checks, `ready` with the original as their only output? Any types to refuse outright (executables, archives)?
+7. **ffprobe for video metadata** (through `TranscoderPort`): bundle a binary (`ffmpeg-static`/`ffprobe-static`), or require FFmpeg on the worker image and on `PATH` locally (and in CI)?
+
+## Phase 8 — Validation and metadata pipeline (all file types)
+
+**Completed:** 2026-12-02 · **Plan task:** 8 · **Milestone:** M3 (Media ready), started
+
+### Answers that shaped this phase
+- **Permanent failures** fail on the first attempt, through BullMQ's unrecoverable error behind our port. The permanent codes:
+  - `UNSUPPORTED_FILE_TYPE`, `TYPE_NOT_ALLOWED`
+  - `SIZE_MISMATCH`, `FILE_TOO_LARGE`
+  - `CORRUPT_FILE`, `MACRO_ENABLED_DOCUMENT`, `IMAGE_DIMENSIONS_TOO_LARGE`
+
+  Storage or DB errors, timeouts and anything unknown are transient.
+- **Type detection:**
+  - `file-type` behind a `FileTypeDetector` port
+  - reject macro-enabled Office files
+  - ZIPs by their central directory only, never extracted
+  - read only the bytes needed
+- **The real type is the truth:**
+  - saved as `detectedContentType` and used for delivery
+  - a different but allowed type passes, with an info log
+  - `TYPE_NOT_ALLOWED` otherwise; no `CONTENT_TYPE_MISMATCH`
+- **Metadata:**
+  - no page or slide counts yet
+  - image dimensions from the header only, with a 50 MP limit
+  - ffprobe for video, then the hand-off to Task 9
+- **Image variants:**
+  - a flag, off by default
+  - widths 320/640/1280, WebP, never upscaled
+  - auto-rotated, all metadata stripped
+  - `sharp` behind an `ImageProcessor` port, only for variants
+- **Generic files:**
+  - an allowlist: ZIP, CSV, TXT, XLSX, JSON
+  - ZIPs stored as they are
+  - `ready` with the original as the only output
+  - a hook for a future virus scanner
+- **FFmpeg:**
+  - installed, not bundled
+  - pinned in the worker image, installed in CI, documented for local dev
+  - paths from config
+  - the worker is not ready without ffprobe
+
+### Delivered
+
+**Permanent failures** (`src/common/jobs/`, the BullMQ adapter)
+- An error declares `readonly permanent = true` (optional on `DomainError`). `isPermanentFailure()` reads it.
+- The adapter reports such a failure as final, then throws BullMQ's `UnrecoverableError`.
+- The consumer logs it at warn ("rejected the file"), not error.
+
+**Storage:** `StoragePort` gains two methods, with 3 new contract tests:
+- `copyObject`: inside storage, across buckets, with its own type and caching; at most 5 GiB
+- `presignGet`: internal, for ffprobe
+
+**Media ports and adapters**
+- Ports (`src/common/media/`): `FileTypeDetector`, `ImageProcessor`, `TranscoderPort` (probe only, for now) and `ContentScanner`.
+- `MediaModule` (`src/lib/media/`, worker only):
+  - **`FileTypeLibraryDetector`:**
+    - `file-type` 22 on the head (64 KiB)
+    - **our own ZIP central-directory reader**: the end record, ZIP64, the directory, with size and entry limits, never decompressing
+    - Office type and macros (`vbaProject.bin`) from entry names; JAR told apart from plain ZIP
+    - text (UTF-8, or UTF-16 with a byte-order mark), the declared type picking CSV, JSON or plain text
+  - **`SharpImageProcessor`:** `image-size` for header dimensions; `sharp` for WebP variants (auto-oriented, metadata stripped, no upscale, pixel limit).
+  - **`NoContentScanner`:** the scan hook, accepting everything.
+- **`FfmpegModule`** (`src/lib/ffmpeg/`, worker only): `FfmpegTranscoder`.
+  - ffprobe as a child process with the job's abort signal, reading through a presigned GET.
+  - Unreadable media becomes `MediaUnreadableError`.
+  - It checks `ffprobe -version` at startup.
+  - The worker's readiness gains an `ffprobe` check (`TranscoderHealthIndicator`).
+
+**Pipelines** (`src/module/asset/application/processing/`)
+- **`PipelineRunner`:** steps in order. It skips checkpointed steps; each step's DB changes and its checkpoint commit in one transaction, on a freshly loaded asset.
+- **Steps:**
+  - **`validation`:** size against the upload and the limit, the real type, macros, the allowlist. It records `detectedContentType` and `sizeBytes`.
+  - **`metadata_extraction`:** image dimensions from the header, with the pixel limit; video ffprobe facts.
+  - **`content_scan`:** files only.
+  - **`image_variants`:** behind the flag.
+  - **`publishing`:** a server-side copy to `outputs/{id}/file/{name}` or `outputs/{id}/images/original.{ext}`, with the real type. The download name's extension follows the real type.
+  - **`finalizing`:** the asset becomes `ready`, with `asset.processing.completed`.
+- **`ProcessingPipelines`** defines document, image, file and video. **Production registers document, image and file;** video waits for Task 9.
+
+**Domain and data**
+- **The asset:** `Asset.detectedContentType`, plus `recordDetectedContentType` and `recordMetadata` (no version bump, no event).
+- **Errors:** seven permanent validation errors.
+- **Output kinds:** `file` and `image_original`.
+- **Migration** `20261202120000_detected_content_type_and_output_kinds` (additive).
+- **API:** `detectedContentType` on the asset view, and the new output kinds; `docs/openapi.json` regenerated (additive).
+
+**Config:**
+- **New:** `VALIDATION_*`, `IMAGE_*`, `FFMPEG_PATH`, `FFPROBE_PATH`.
+- **`UPLOAD_FILE_CONTENT_TYPES`** is now the allowlist, enforced at upload creation as well.
+- **Document, image and file size limits** are capped at 5 GiB (one CopyObject).
+
+**Infra**
+- `Dockerfile`: targets `api` and `worker`. The worker gets FFmpeg 9.1 from `mwader/static-ffmpeg`, pinned by digest.
+- CI installs the same binaries.
+- `.dockerignore` keeps `.env` and `.keys` out of images.
+- FFmpeg 9.1 is now installed on this machine (`winget`).
+
+**Tests:** integration tests run with job consumers off by default (`JOB_CONSUMERS_ENABLED=false`); suites that process start them.
+- `test/support/zip-builder.ts`: ZIP, OOXML, macro and zip-bomb fixtures.
+- `test/support/worker-process.ts`: compiles and spawns a real worker process, in a `hang` or `hang-on-publish` mode.
+
+### Decisions recorded
+- [ADR 019](docs/adr/019-validation-and-metadata-pipelines.md): permanent vs transient, steps and checkpoints, detection (with why ZIPs use our own reader), declared vs real type, metadata, server-side publishing, variants, generic files, FFmpeg.
+- [docs/processing.md](docs/processing.md): the FFmpeg installs (image, CI, local), the pipelines, the config reference, the error codes, the logs.
+- Also updated: plan Task 8, README §12 (disguised and mislabeled files), `CLAUDE.md` (FFmpeg, ranged reads, the permanent flag), `.env.example`.
+
+### Verification
+- `npm test`: **477 of 477** pass. New:
+  - **ZIP directory reader:** entries, a comment that looks like a signature, ZIP64, empty, limits, truncated and damaged archives, **a 256 MiB zip bomb read with a few KiB**
+  - **text sniffing:** UTF-8, UTF-16, BOM, cut characters, NUL and control characters
+  - **detector, with real `file-type`:**
+    - PDF, PNG/JPEG whatever was declared, an executable
+    - DOCX/PPTX/XLSX, macro DOCX/PPTX, plain ZIP vs JAR
+    - text formats, unknown bytes, a damaged ZIP
+    - only the head read
+  - **sharp adapter:** header sizes, orientation, resize, no upscale, EXIF stripped, pixel limit
+  - **ffprobe parser**
+  - **the rest:** the permanent marker, extensions per type, new asset methods, config
+- `npm run test:int`: **207 of 207** pass. New:
+  - **25 pipeline tests** (real uploads to MinIO, the real worker with production pipelines plus video, BullMQ, FFmpeg 9.1):
+    - **documents:** PDF, DOCX and PPTX reach `ready`, published at `outputs/{id}/file/{name}` as the real type with immutable caching. A "notes.pdf" that is a DOCX is served as "notes.docx".
+    - **first-attempt rejections** (job attempts 1, BullMQ attemptsMade 1, warn not error):
+      - **renamed `.exe` declared as PDF** → `TYPE_NOT_ALLOWED`
+      - unknown bytes → `UNSUPPORTED_FILE_TYPE`
+      - **macro DOCX** → `MACRO_ENABLED_DOCUMENT`
+      - a ZIP declared as DOCX → `TYPE_NOT_ALLOWED`
+      - damaged DOCX → `CORRUPT_FILE`
+      - **10 000 × 10 000 PNG header** → `IMAGE_DIMENSIONS_TOO_LARGE`
+      - object replaced after the upload → `SIZE_MISMATCH`
+    - **images:**
+      - **a PNG declared as JPEG** → `ready`, `detectedContentType: image/png`, 800×600, `original.png`, no variants by default
+      - variants on: only 320 wide (640 and 1280 would upscale); a 1000×600 JPEG with EXIF orientation 6 becomes 600×1000 and the variant 320×533; WebP, no EXIF
+    - **files:**
+      - ZIP, CSV, TXT, XLSX and JSON reach `ready`
+      - an executable declared as ZIP → `TYPE_NOT_ALLOWED`
+      - **a ~1 GiB zip bomb (1 MiB file)** → `ready`, every storage read ranged, **under 200 KiB read** in total, heap growth under 100 MiB, published by a copy inside storage
+    - **retries and checkpoints:**
+      - a storage error during validation is retried → `ready` on attempt 2
+      - a failure in `publishing` resumes there (validation ran once)
+      - **a real worker process killed while publishing**: another worker resumes at `publishing`, and validation isn't repeated
+    - **video:** a generated H.264/AAC MP4 probed through a presigned GET (320×240, about 2 s, 25 fps); a damaged MP4 → `CORRUPT_FILE` on the first attempt
+  - **health:** the worker reports `ffprobe: up`; the api has no ffprobe check; a missing ffprobe → 503 `ffprobe: down`
+  - **an upload refusal:** a `file` upload declared as an executable is refused at creation
+- `npm run test:storage`: 34 of 34 pass, including `copyObject` (cross-bucket, replaced type and caching, idempotent, missing source) and `presignGet` (whole and ranged reads).
+- Lint (0 warnings), Prettier, `tsc`, build and `openapi:check` are clean. The migration applies, with no drift.
+- **The worker image builds** (`docker build --target worker .`, 1.43 GB): ffprobe 9.1 inside, running as `node`, and `sharp` and `file-type` load. Run against the local stack, it answers readiness 200 with `ffprobe: up`.
+
+### Known gaps
+- **Video isn't processed in production yet.** Its pipeline stops after metadata until Task 9 adds transcoding, so the video queue isn't consumed.
+- **Archives are only examined as far as their directory.** A zip bomb is stored and served as uploaded; whoever extracts it bears the cost.
+- **No virus scanning:** `content_scan` is a hook with a no-op scanner.
+- **Text must be UTF-8 or UTF-16 with a byte-order mark.** A CSV exported in Windows-1252 with accented characters isn't valid UTF-8, so it fails with `UNSUPPORTED_FILE_TYPE`.
+- **CSV, JSON and plain text are told apart by the declared type** (bytes can't). JSON is checked only for its first character.
+- **Office checks are VBA macros only.** Embedded OLE objects, external links and DDE are not inspected. Password-protected Office files (CFB containers) and old `.doc`/`.ppt` files are `TYPE_NOT_ALLOWED`.
+- **PDFs are checked by signature only.** A truncated PDF passes.
+- **Image variants read the whole image into memory** (at most `UPLOAD_IMAGE_MAX_SIZE`, 50 MiB).
+- **For Task 12:** recording metadata doesn't bump the asset version.
+  - If attach and detach don't bump it either, a pipeline commit and an attach running at the same moment could overwrite each other's fields.
+  - Attach should bump the version, or update only its own column.
+- **Readiness needs ffprobe** even though nothing uses it in production until Task 9 (as you asked).
+
+### Open questions for Phase 9 (video transcoding)
+1. **Encoding ladder, profile v1:**
+   - which renditions (e.g. 1080p, 720p, 480p, 360p)
+   - H.264 (`libx264`) + AAC?
+   - rate control: capped CRF (e.g. CRF 21 with a maxrate per rung) or fixed bitrates?
+   - which `libx264` preset?
+2. **Keyframes:** a fixed GOP aligned to the HLS segment length of Task 10 (e.g. 2 s keyframes for 4 or 6 s segments), so renditions switch cleanly?
+3. **Fan-out:** one queue job per rendition plus a finalize job (BullMQ flows behind the port), with ids derived from the `ProcessingJob` id (e.g. `job_…-720p`)? And each rendition's timeout: `duration × 2 + 15 min`, capped at what?
+4. **Source access:** FFmpeg reads the original through a presigned GET (no full download; storage serves the ranges it seeks), or each rendition job downloads the source to its workspace first?
+5. **Disk-based admission:**
+   - the free-disk factor (e.g. 3 × source size for a download, or a fixed headroom if reading over HTTP)
+   - what happens when disk is short: hand the job back to the queue without using an attempt, after a delay of how long?
+6. **Limits that should fail for good:**
+   - a maximum duration (e.g. 6 h)
+   - a maximum source resolution (e.g. 4K)
+   - HDR or 10-bit sources: tone-map to 8-bit SDR, or reject?
+7. **Progress:** update `ProcessingJob.progress` how often (every 5 %, or every 10 s)? Outbox events only on step changes, as planned?
 
 ---
 
@@ -698,3 +1143,29 @@ Things the Main (.NET) team must do for the integration. This list grows with ea
    - `409 UPLOAD_EXPIRED`: the 24 h session is over. Start a new upload; the old asset becomes `expired` (a webhook comes in Task 11).
 6. **Tell users an unfinished upload doesn't resume** after the session expires. They upload again.
 7. **Regenerate the typed client.** The upload operations are no longer `planned`, `renewUploadUrl` is new, and each operation lists its error codes.
+
+### From Phase 7: processing jobs
+1. **A 5xx from `POST /uploads/{uploadId}/complete` is safe to retry, with the same call.** The upload may already be confirmed, and processing just couldn't be queued (Redis unavailable). The retry queues it and answers `200`.
+2. **New `errorCode`s on failed assets** (visible on the asset now, in webhooks from Task 11):
+   - `PROCESSING_TIMEOUT`: processing ran past its time limit on every attempt.
+   - `PROCESSING_INTERRUPTED`: the workers processing it kept stopping.
+   - `PROCESSING_FAILED`: an unexpected error on every attempt.
+   - Pipeline-specific codes (e.g. `UNSUPPORTED_FILE_TYPE`) come in Task 8.
+
+   Treat any of them as "failed, may be retried by an admin".
+
+### From Phase 8: validation and metadata
+1. **Regenerate the typed client.** The asset view has a new field, `detectedContentType`, and the output kinds `file` and `image_original` are new. Both changes are additive.
+2. **Trust `detectedContentType`, not the type the browser declared.** A file uploaded as `photo.jpg` that is really a PNG is an `image/png` asset, delivered as PNG.
+3. **New `errorCode`s on failed assets.** All of them fail at once, without retries: the user has to upload a different file.
+
+   | Code | Tell the user |
+   |---|---|
+   | `TYPE_NOT_ALLOWED` | This kind of file isn't accepted here (e.g. an executable renamed to `.pdf`) |
+   | `UNSUPPORTED_FILE_TYPE` | The file isn't a format we recognise |
+   | `MACRO_ENABLED_DOCUMENT` | Documents with macros aren't accepted; save without macros (`.docx`, not `.docm`) |
+   | `CORRUPT_FILE` | The file is damaged |
+   | `IMAGE_DIMENSIONS_TOO_LARGE` | The image is too large (over 50 megapixels) |
+   | `FILE_TOO_LARGE` / `SIZE_MISMATCH` | The upload doesn't match what was sent; upload again |
+
+4. **`file` uploads now take an allowlist:** ZIP, CSV, TXT, XLSX, JSON. Other declared types are refused at creation with `422 CONTENT_TYPE_NOT_ALLOWED`. Send the canonical type (`application/zip`, not Windows' `application/x-zip-compressed`).

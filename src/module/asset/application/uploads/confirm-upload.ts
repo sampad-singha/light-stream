@@ -13,6 +13,7 @@ import {
   UploadSizeMismatchError,
 } from '../../domain/errors.js';
 import { ProcessingJob } from '../../domain/processing-job.js';
+import { EnqueueProcessing } from '../processing/enqueue-processing.js';
 import type { UploadSession } from '../../domain/upload-session.js';
 import { AssetRepository } from '../ports/asset.repository.js';
 import { ProcessingJobRepository } from '../ports/processing-job.repository.js';
@@ -37,6 +38,9 @@ export interface UploadCompletion {
  * `completed`, asset `uploaded`, a processing job, asset `queued`, with an outbox event per
  * status change. Idempotent: confirming a completed session returns the same result, and
  * of two concurrent confirmations the asset's version check lets exactly one commit.
+ *
+ * After the commit, the processing job is put on its queue; every repeated call ensures it
+ * is there (a no-op once it is).
  */
 @Injectable()
 export class ConfirmUpload {
@@ -49,11 +53,16 @@ export class ConfirmUpload {
     private readonly clock: Clock,
     private readonly storage: StoragePort,
     private readonly uploadStorage: UploadStorage,
+    private readonly enqueue: EnqueueProcessing,
   ) {}
 
   async execute(uploadId: string): Promise<UploadCompletion> {
     const session = await this.load(uploadId);
-    if (session.state === 'completed') return this.result(session);
+    if (session.state === 'completed') {
+      // A repeated call also repairs an enqueue its first run lost (Redis was down).
+      await this.enqueue.execute(session.assetId);
+      return this.result(session);
+    }
     session.assertOpenAt(this.clock.now());
 
     const head = await this.storage.headObject(
@@ -93,8 +102,10 @@ export class ConfirmUpload {
     if (final.state !== 'completed') {
       throw new Error(`Upload ${uploadId} is still open after confirmation`);
     }
-    // TODO(Task 7): enqueue the processing job once the transaction has committed; the
-    // reconciler (Task 14) re-enqueues `queued` assets whose enqueue was lost.
+    // Only after the commit (ADR 018). If Redis is down this throws, and the caller's retry
+    // (Main's complete call, the redelivered object event) enqueues; a crash right here is
+    // left to the reconciler (Task 14).
+    await this.enqueue.execute(final.assetId);
     return this.result(final);
   }
 

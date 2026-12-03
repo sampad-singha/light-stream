@@ -1,0 +1,16 @@
+# Built inside the image, or not needed there.
+node_modules
+dist
+coverage
+*.tsbuildinfo
+.git
+.github
+.claude
+.agents
+.windsurf
+
+# Secrets never enter an image: configuration comes from the environment at run time.
+.env
+.env.*
+!.env.example
+.keys
