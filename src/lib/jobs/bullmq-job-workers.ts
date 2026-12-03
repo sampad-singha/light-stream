@@ -1,6 +1,13 @@
 import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
-import { UnrecoverableError, WaitingError, Worker, type Job } from 'bullmq';
 import {
+  DelayedError,
+  UnrecoverableError,
+  WaitingError,
+  Worker,
+  type Job,
+} from 'bullmq';
+import {
+  JobDeferral,
   JobInterruptedError,
   WorkerShutdownError,
   isPermanentFailure,
@@ -15,6 +22,7 @@ import {
 } from '../../common/jobs/job-queue.port.js';
 import { retryDelayMs } from '../../common/jobs/retry-backoff.js';
 import { runAbortable } from '../../common/jobs/run-abortable.js';
+import { TIMEOUT_KEY } from './bullmq-job-queue.js';
 import { JobQueueSettings } from './job-queue-settings.js';
 
 /** BullMQ's own reason when it fails a job taken over from dead workers too often. */
@@ -53,6 +61,8 @@ export class BullMqJobWorkers extends JobWorkers implements OnModuleDestroy {
  *
  * - times each attempt out and aborts its work (BullMQ has no job timeout);
  * - fails a job on the first attempt when its error is permanent (`isPermanentFailure`);
+ * - puts a job back after a delay, without using an attempt, when its consumer defers it;
+ * - uses a job's own timeout when it has one (a video's renditions, ADR 020);
  * - tells the consumer about a failure before BullMQ records it, so the database is
  *   updated first;
  * - gives up on a job interrupted more than `maxStalledCount` times, database first too;
@@ -135,7 +145,8 @@ class BullMqConsumption {
 
     try {
       await runAbortable((signal) => this.consumer.run({ ...info, signal }), {
-        timeoutMs: this.settings.queues[this.queue].timeoutMs,
+        timeoutMs:
+          ownTimeout(job) ?? this.settings.queues[this.queue].timeoutMs,
         graceMs: this.settings.abortGraceMs,
         signals: cancel
           ? [this.shutdown.signal, cancel]
@@ -146,6 +157,14 @@ class BullMqConsumption {
           ),
       });
     } catch (error) {
+      if (error instanceof JobDeferral && token) {
+        // Not now (e.g. not enough disk): back in the queue after the delay, attempt unused.
+        await job.moveToDelayed(Date.now() + error.delayMs, token);
+        this.logger.log(
+          `Job ${job.id} deferred for ${error.delayMs} ms: ${error.message}`,
+        );
+        throw new DelayedError();
+      }
       if (error instanceof WorkerShutdownError && token) {
         await this.consumer
           .released(info)
@@ -218,11 +237,27 @@ class BullMqConsumption {
       id: job.id!,
       queue: this.queue,
       type: job.name,
-      payload: (job.data ?? {}) as JobPayload,
+      payload: payloadOf(job),
       attempt,
       maxAttempts: job.opts.attempts ?? 1,
     };
   }
+}
+
+/** The job's data without the adapter's own keys. */
+function payloadOf(job: Job): JobPayload {
+  const { [TIMEOUT_KEY]: _timeout, ...payload } = (job.data ?? {}) as Record<
+    string,
+    unknown
+  >;
+  return payload;
+}
+
+function ownTimeout(job: Job): number | undefined {
+  const value = (job.data as Record<string, unknown> | undefined)?.[
+    TIMEOUT_KEY
+  ];
+  return typeof value === 'number' && value > 0 ? value : undefined;
 }
 
 function describe(value: unknown): string {

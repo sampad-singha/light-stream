@@ -15,12 +15,21 @@ import { PipelineHandlers } from '../../application/processing/pipeline-handlers
 import {
   PROCESSING_QUEUES,
   pipelinesOn,
+  processingErrorCode,
 } from '../../application/processing/processing-queues.js';
 import {
   RecordProcessingFailure,
   ReleaseProcessingJob,
 } from '../../application/processing/record-processing-outcome.js';
 import { RunProcessingJob } from '../../application/processing/run-processing-job.js';
+import { RecordTaskFailure } from '../../application/processing/video/record-task-outcome.js';
+import { RunVideoFinalize } from '../../application/processing/video/run-video-finalize.js';
+import { RunVideoTask } from '../../application/processing/video/run-video-task.js';
+import {
+  VIDEO_JOB_TYPES,
+  isVideoTaskJob,
+  processingJobIdOf,
+} from '../../application/processing/video/video-jobs.js';
 
 export abstract class ProcessingJobConsumerSettings {
   /** `JOB_CONSUMERS_ENABLED`. */
@@ -41,9 +50,28 @@ export class ProcessingJobConsumer
   private readonly logger = new Logger(ProcessingJobConsumer.name);
   private consumptions: JobConsumption[] = [];
   private readonly consumer: JobConsumer = {
-    run: (job) => this.runJob.execute(job),
+    // A pipeline's own job, or one of a video's child jobs (ADR 020).
+    run: (job) => {
+      if (isVideoTaskJob(job.type)) return this.runTask.execute(job);
+      if (job.type === VIDEO_JOB_TYPES.finalize) {
+        return this.runFinalize.execute(job);
+      }
+      return this.runJob.execute(job);
+    },
     failed: async (job, failure) => {
-      const outcome = await this.recordFailure.execute(job, failure);
+      const outcome = isVideoTaskJob(job.type)
+        ? await this.taskFailure.execute(job.id, failure)
+        : job.type === VIDEO_JOB_TYPES.finalize
+          ? failure.final
+            ? await this.recordFailure.record(
+                processingJobIdOf(job.payload),
+                failure,
+              )
+            : {
+                kind: 'retrying' as const,
+                errorCode: processingErrorCode(failure.error),
+              }
+          : await this.recordFailure.execute(job, failure);
       const why =
         failure.error instanceof Error
           ? failure.error.message
@@ -66,7 +94,12 @@ export class ProcessingJobConsumer
         );
       }
     },
-    released: (job) => this.release.execute(job.id),
+    released: async (job) => {
+      if (isVideoTaskJob(job.type)) return this.taskFailure.release(job.id);
+      // A finalize job changes nothing until its commit: nothing to undo.
+      if (job.type === VIDEO_JOB_TYPES.finalize) return;
+      return this.release.execute(job.id);
+    },
   };
 
   constructor(
@@ -75,6 +108,9 @@ export class ProcessingJobConsumer
     private readonly runJob: RunProcessingJob,
     private readonly recordFailure: RecordProcessingFailure,
     private readonly release: ReleaseProcessingJob,
+    private readonly runTask: RunVideoTask,
+    private readonly taskFailure: RecordTaskFailure,
+    private readonly runFinalize: RunVideoFinalize,
     private readonly settings: ProcessingJobConsumerSettings,
   ) {}
 

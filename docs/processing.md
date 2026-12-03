@@ -7,9 +7,10 @@ images and generic files then become `ready`. Decisions:
 
 ## FFmpeg is required on the worker
 
-FFmpeg is installed, never bundled through npm. The worker checks `ffprobe -version` at
-startup, and its readiness (`/health/ready`) answers **503 with `ffprobe: down`** while
-ffprobe is missing or failing.
+FFmpeg is installed, never bundled through npm. The worker checks at startup that `ffprobe`
+and `ffmpeg` run and that the build has what encoding needs: the filters `zscale` (the zimg
+library, for HDR tone mapping), `tonemap`, `fps` and `scale`, and the encoders `libx264` and
+`aac`. Its readiness (`/health/ready`) answers **503 with `ffmpeg: down`** until they do.
 
 | Where | How |
 |---|---|
@@ -30,7 +31,7 @@ The api doesn't need FFmpeg and doesn't check for it.
 | document (PDF, DOCX, PPTX) | validation → metadata_extraction → publishing → finalizing | `ready`; the file at `outputs/{assetId}/file/{name}` |
 | image (JPEG, PNG, WebP) | validation → metadata_extraction → image_variants → publishing → finalizing | `ready`; `outputs/{assetId}/images/original.{ext}`, plus WebP variants when on |
 | file (ZIP, CSV, TXT, XLSX, JSON) | validation → metadata_extraction → content_scan → publishing → finalizing | `ready`; the file at `outputs/{assetId}/file/{name}`, a ZIP never extracted |
-| video | validation → metadata_extraction | Not consumed in production until Task 9 (transcoding); video jobs wait |
+| video | validation → metadata_extraction → transcoding, then one child job per rendition and one for audio, then finalize (renditions_recorded) | Renditions at `outputs/{assetId}/v1/{rendition}/video.mp4`, audio at `outputs/{assetId}/v1/audio/audio.m4a` (ADR 020). Not consumed in production until Task 10 makes videos playable; video jobs wait |
 
 Each step is checkpointed: a retry, or another worker after a crash, resumes at the first
 step not done.
@@ -49,6 +50,33 @@ step not done.
 | `IMAGE_VARIANT_WIDTHS` | `320,640,1280` | Widths above the image's own are skipped |
 | `IMAGE_VARIANT_QUALITY` | `80` | WebP quality, 1–100 |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | Found on `PATH` by default |
+| `FFMPEG_STALL_TIMEOUT` | `10m` | An encode with no progress this long is killed (`TRANSCODE_STALLED`, retried) |
+| `VIDEO_PROFILE_VERSION` | `1` | The encoding profile new videos get (`src/config/encoding-profiles.ts`) |
+| `VIDEO_MAX_DURATION` | `6h` | Longer videos fail with `DURATION_TOO_LONG` |
+| `VIDEO_MAX_LONG_SIDE` / `VIDEO_MAX_SHORT_SIDE` | `3840` / `2160` | Larger sources fail with `RESOLUTION_TOO_HIGH` |
+| `TRANSCODE_TIMEOUT_FACTOR` / `_EXTRA` / `_MIN` / `_MAX` | `2` / `15m` / `30m` / `12h` | Each rendition or audio job's timeout |
+| `WORKER_TEMP_DIR` | the OS temp dir + `light-stream-work` | Job workspaces; one per worker, never shared |
+| `VIDEO_DISK_SOURCE_FACTOR` / `VIDEO_DISK_HEADROOM` | `2` / `5GiB` | Free disk a video job needs: source × factor + headroom |
+| `VIDEO_DISK_RETRY_DELAY` / `VIDEO_DISK_MAX_WAIT` | `2m` / `6h` | Re-check delay while short of disk; total wait before `INSUFFICIENT_WORKER_DISK` |
+| `PROGRESS_WRITE_INTERVAL` | `10s` | Progress goes to the database at most this often |
+
+## Video workers
+
+- **Disk:** a rendition or audio job starts only with **source size × 2 + 5 GiB** free on
+  `WORKER_TEMP_DIR`.
+  - Otherwise it goes back to the queue (no attempt used) and is retried every ~2 min.
+  - After 6 h of that it fails with `INSUFFICIENT_WORKER_DISK`, and the worker logs
+    `ALERT insufficient worker disk` at error. **Alert on that line** until Task 15 adds metrics.
+  - **Give video workers at least 60 GB of disk** for the 20 GB upload limit.
+- **`WORKER_TEMP_DIR` per worker:**
+  - Each job downloads the original there, encodes, uploads, and deletes its workspace.
+  - On startup the worker removes workspaces that stopped processes left behind.
+  - **Never share the directory between worker instances.**
+- **CPU:** `JOB_VIDEO_CONCURRENCY=1`, because FFmpeg uses every core. Scale video by adding
+  workers: each rendition is its own job, so a video's renditions encode in parallel across
+  workers.
+- **Timeouts:** each rendition gets `duration × 2 + 15 min` (30 min to 12 h). An encode with
+  no progress for 10 min (`FFMPEG_STALL_TIMEOUT`) is killed and retried.
 
 ## Error codes on failed assets
 
@@ -63,10 +91,13 @@ These fail **on the first attempt**: the file itself is the problem, and retryin
 | `IMAGE_DIMENSIONS_TOO_LARGE` | More pixels than `IMAGE_MAX_PIXELS` |
 | `SIZE_MISMATCH` | Storage holds another size than the upload verified (the object was replaced) |
 | `FILE_TOO_LARGE` | Over the asset type's size limit |
+| `DURATION_TOO_LONG` | A video longer than `VIDEO_MAX_DURATION` |
+| `RESOLUTION_TOO_HIGH` | A video above 4K (either orientation) |
+| `INSUFFICIENT_WORKER_DISK` | No worker had the disk for a video for 6 h: an infrastructure problem, alerted |
 
-Anything else (storage, database, network, a missing tool, a timeout) is retried with
-backoff. After the last attempt it fails with `PROCESSING_FAILED`, `PROCESSING_TIMEOUT` or
-`PROCESSING_INTERRUPTED` (ADR 018).
+Anything else (storage, database, network, a missing tool, a timeout, a stalled encoder) is
+retried with backoff. After the last attempt it fails with `PROCESSING_FAILED`,
+`PROCESSING_TIMEOUT`, `PROCESSING_INTERRUPTED` (ADR 018) or `TRANSCODE_STALLED` (ADR 020).
 
 ## Logs worth knowing
 

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Clock } from '../../../../../common/clock/clock.js';
 import { ImageProcessor } from '../../../../../common/media/image-processor.port.js';
 import {
+  HDR_TRANSFERS,
   MediaUnreadableError,
   TranscoderPort,
 } from '../../../../../common/media/transcoder.port.js';
@@ -9,11 +10,13 @@ import { StoragePort } from '../../../../../common/storage/storage.port.js';
 import type { Asset } from '../../../domain/asset.js';
 import {
   CorruptFileError,
+  DurationTooLongError,
   ImageDimensionsTooLargeError,
-  UnsupportedFileTypeError,
+  ResolutionTooHighError,
 } from '../../../domain/errors.js';
 import { ObjectKeys } from '../../../domain/object-keys.js';
 import { PipelineSettings } from '../pipeline-settings.js';
+import { VideoSettings } from '../video/video-settings.js';
 import {
   STEPS,
   type PipelineStep,
@@ -32,7 +35,9 @@ const PROBE_URL_TTL_SECONDS = 15 * 60;
  * - images: width and height (as displayed, after EXIF rotation) from the header only.
  *   Over `IMAGE_MAX_PIXELS` fails with IMAGE_DIMENSIONS_TOO_LARGE;
  * - videos: ffprobe through a presigned GET (it reads only what it needs): duration,
- *   dimensions, codecs, frame rate. Unreadable media fails with CORRUPT_FILE;
+ *   dimensions as displayed, codecs, frame rate, colour (HDR, bit depth). Unreadable media
+ *   or no video stream fails with CORRUPT_FILE; over VIDEO_MAX_DURATION with
+ *   DURATION_TOO_LONG; above 4K with RESOLUTION_TOO_HIGH (ADR 020);
  * - documents and files: nothing yet (page and slide counts are skipped for now).
  */
 @Injectable()
@@ -44,6 +49,7 @@ export class MetadataStep implements PipelineStep {
     private readonly images: ImageProcessor,
     private readonly transcoder: TranscoderPort,
     private readonly settings: PipelineSettings,
+    private readonly videoLimits: VideoSettings,
     private readonly clock: Clock,
   ) {}
 
@@ -111,20 +117,57 @@ export class MetadataStep implements PipelineStep {
       throw error;
     }
     const video = probe.video;
-    if (!video) {
-      throw new UnsupportedFileTypeError(
+    if (!video)
+      throw new CorruptFileError(asset.id, 'the file has no video stream');
+    const durationSeconds = probe.durationSeconds;
+    if (!durationSeconds || durationSeconds <= 0) {
+      throw new CorruptFileError(
         asset.id,
-        'the file has no video stream',
+        'the video has no readable duration',
       );
     }
+    if (durationSeconds > this.videoLimits.maxDurationSeconds) {
+      throw new DurationTooLongError(
+        asset.id,
+        durationSeconds,
+        this.videoLimits.maxDurationSeconds,
+      );
+    }
+
+    // As it displays: non-square pixels stretched out, then a quarter turn swaps the sides.
+    const stretched = Math.round(video.width * video.sampleAspectRatio);
     const turned = video.rotation === 90 || video.rotation === 270;
+    const width = turned ? video.height : stretched;
+    const height = turned ? stretched : video.height;
+    if (
+      Math.max(width, height) > this.videoLimits.maxLongSide ||
+      Math.min(width, height) > this.videoLimits.maxShortSide
+    ) {
+      throw new ResolutionTooHighError(
+        asset.id,
+        width,
+        height,
+        this.videoLimits.maxLongSide,
+        this.videoLimits.maxShortSide,
+      );
+    }
+    const hdr =
+      video.colorTransfer !== null &&
+      HDR_TRANSFERS.includes(video.colorTransfer);
     const facts = {
-      durationSeconds: probe.durationSeconds,
-      width: turned ? video.height : video.width,
-      height: turned ? video.width : video.height,
+      durationSeconds,
+      width,
+      height,
       videoCodec: video.codec,
       frameRate: video.frameRate,
+      frameRateRational: video.frameRateRational,
       rotation: video.rotation,
+      bitDepth: video.bitDepth,
+      hdr,
+      colorTransfer: video.colorTransfer,
+      colorPrimaries: video.colorPrimaries,
+      colorSpace: video.colorSpace,
+      colorRange: video.colorRange,
       audioCodec: probe.audio?.codec ?? null,
       audioChannels: probe.audio?.channels ?? null,
       audioSampleRate: probe.audio?.sampleRate ?? null,

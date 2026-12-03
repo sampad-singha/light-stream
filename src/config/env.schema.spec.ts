@@ -424,3 +424,50 @@ describe('envSchema: processing pipelines', () => {
     },
   );
 });
+
+describe('envSchema: video transcoding', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+  const MIN = 60_000;
+
+  it('defaults the profile, limits, timeouts, disk admission and progress', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      VIDEO_PROFILE_VERSION: 1,
+      VIDEO_MAX_DURATION: 6 * 60 * MIN,
+      VIDEO_MAX_LONG_SIDE: 3840,
+      VIDEO_MAX_SHORT_SIDE: 2160,
+      TRANSCODE_TIMEOUT_FACTOR: 2,
+      TRANSCODE_TIMEOUT_EXTRA: 15 * MIN,
+      TRANSCODE_TIMEOUT_MIN: 30 * MIN,
+      TRANSCODE_TIMEOUT_MAX: 12 * 60 * MIN,
+      FFMPEG_STALL_TIMEOUT: 10 * MIN,
+      VIDEO_DISK_SOURCE_FACTOR: 2,
+      VIDEO_DISK_HEADROOM: 5 * 1024 ** 3,
+      VIDEO_DISK_RETRY_DELAY: 2 * MIN,
+      VIDEO_DISK_MAX_WAIT: 6 * 60 * MIN,
+      PROGRESS_WRITE_INTERVAL: 10_000,
+      WORKER_TEMP_DIR: expect.stringContaining('light-stream-work'),
+    });
+  });
+
+  it('refuses a profile version that does not exist', () => {
+    expect(
+      parse({ VIDEO_PROFILE_VERSION: '2' }).error?.issues[0]?.path,
+    ).toEqual(['VIDEO_PROFILE_VERSION']);
+  });
+
+  it('refuses a minimum timeout above the maximum', () => {
+    expect(
+      parse({ TRANSCODE_TIMEOUT_MIN: '13h' }).error?.issues[0]?.path,
+    ).toEqual(['TRANSCODE_TIMEOUT_MIN']);
+  });
+
+  it.each([
+    ['VIDEO_MAX_DURATION', '21600'],
+    ['VIDEO_DISK_HEADROOM', '5GB'],
+    ['TRANSCODE_TIMEOUT_FACTOR', '0'],
+    ['VIDEO_MAX_LONG_SIDE', '0'],
+  ])('refuses %s=%s', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});

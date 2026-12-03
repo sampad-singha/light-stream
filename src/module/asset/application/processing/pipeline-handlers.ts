@@ -19,8 +19,15 @@ export interface PipelineRun {
  * Does the pipeline's work for one asset (Task 8 on). The runner has already moved the asset
  * to `processing`; the handler moves it to `ready`, with its outputs and metadata, in one
  * transaction. Throwing fails the attempt: a `DomainError`'s code becomes the errorCode.
+ *
+ * Returning `handed_off` means the work goes on in other queue jobs (a video's renditions,
+ * ADR 020): the processing job stays `running` until those finish it.
  */
-export type PipelineHandler = (run: PipelineRun) => Promise<void>;
+export type PipelineHandler = (
+  run: PipelineRun,
+) => Promise<PipelineOutcome | void>;
+
+export type PipelineOutcome = 'done' | 'handed_off';
 
 /** Port: the handler for each pipeline, when there is one. */
 export abstract class PipelineHandlers {

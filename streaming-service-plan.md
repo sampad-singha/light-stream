@@ -213,15 +213,16 @@
 **Goal:** Convert a source video into the renditions in the encoding ladder.
 
 **Architectural decisions**
-- `TranscoderPort` (probe, transcode rendition, extract audio, capture frame). The default adapter runs FFmpeg as a child process with a timeout and progress parsing.
-- **Encoding profiles are versioned config** (for example `profile v1` = 1080p/720p/480p with set bitrates). The asset stores `profileVersion`, and outputs live under `v{profileVersion}/`, so a future re-encode never overwrites live files.
-- Skip renditions larger than the source resolution.
-- **Fan-out and fan-in:** one child job per rendition, plus a parent "finalize" job that runs when all children succeed (BullMQ flows, or an equivalent behind the port). Renditions are retried individually. Rendition job ids derive from the `ProcessingJob` id (ADR 018).
-- **Timeout per rendition** based on the video's duration (e.g. `duration × 2 + 15 min`, with a cap) instead of the flat 2 h of Task 7.
-- Workspace: each job gets its own temp directory, deleted in `finally` and swept on worker startup.
-- **Disk-based admission:** a worker accepts a video job only when free disk is at least the source size times a configurable factor.
+- `TranscoderPort` (probe, encode a rendition, encode the audio, measure bitrates; capture frame in Task 10). The default adapter runs FFmpeg as a child process with the job's abort signal, progress parsing and a stall watchdog (no progress for 10 min: killed, transient).
+- **Encoding profiles are versioned config** (`src/config/encoding-profiles.ts`). The asset stores `profileVersion`, and outputs live under `v{profileVersion}/`, so a future re-encode never overwrites live files. **Profile v1** (ADR 020): 1080p/720p/480p/360p by the short side; H.264 High 8-bit yuv420p; capped CRF 23 with maxrate 5/3/1.5/0.8 Mbps and bufsize 2 × maxrate; veryfast; source fps capped at 30, CFR; keyframes every 2 s with no scene cuts; AAC-LC 128 kbps stereo 48 kHz encoded once as a shared track; rotation applied; HDR/10-bit tone-mapped to 8-bit SDR (zscale).
+- Skip renditions larger than the source resolution; keep the aspect ratio. Record each rendition's measured average and peak (per 6 s segment) bitrate.
+- **Fan-out and fan-in:** one child job per rendition and one for audio, plus a parent "finalize" job that runs when all children succeed (BullMQ flows behind the port). Ids derive from the `ProcessingJob` id: `job_…-1080p`, `job_…-audio`, `job_…-finalize`. Each child retries on its own; one failing for good fails the asset. Children are rows in `processing_tasks`.
+- **Timeout per child:** `duration × 2 + 15 min`, 30 min to 12 h (config).
+- **Source input:** each child downloads the original (streamed) to its own workspace; never reads over a presigned URL. Workspace deleted in `finally`; a startup sweep removes those of dead processes.
+- **Disk-based admission:** source size × 2 + 5 GiB free, else back in the queue after ~2 min without using an attempt; after 6 h in total, `INSUFFICIENT_WORKER_DISK` plus an alert. Video workers need at least 60 GB of disk.
+- **Limits (permanent):** `DURATION_TOO_LONG` (over 6 h), `RESOLUTION_TOO_HIGH` (above 4K), `CORRUPT_FILE` (no video stream or unreadable).
 - Upload each finished rendition right away, then delete its local copy.
-- Progress: update `ProcessingJob` progress in the DB. Emit outbox events only on step changes.
+- Progress: written at most every 10 s when changed; the job's progress is the renditions' average weighted by pixels; it also feeds the stall watchdog. Outbox events only on step changes.
 
 **Done when:** a sample video produces all expected renditions in MinIO, a killed rendition job retries alone, and temp disk is empty after jobs finish.
 

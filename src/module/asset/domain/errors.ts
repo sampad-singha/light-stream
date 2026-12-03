@@ -272,3 +272,61 @@ export class ImageDimensionsTooLargeError extends DomainError {
     this.details = { width, height, maxPixels };
   }
 }
+
+// ── Video (permanent unless noted, ADR 020) ───────────────────────────────────
+
+/** Longer than VIDEO_MAX_DURATION. */
+export class DurationTooLongError extends DomainError {
+  readonly code = 'DURATION_TOO_LONG';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, durationSeconds: number, maxSeconds: number) {
+    super(
+      `Asset ${assetId}: ${durationSeconds} s is over the ${maxSeconds}-second limit`,
+    );
+    this.details = { durationSeconds, maxSeconds };
+  }
+}
+
+/** Above 4K (or the configured limit), in either orientation. */
+export class ResolutionTooHighError extends DomainError {
+  readonly code = 'RESOLUTION_TOO_HIGH';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(
+    assetId: string,
+    width: number,
+    height: number,
+    maxLongSide: number,
+    maxShortSide: number,
+  ) {
+    super(
+      `Asset ${assetId}: ${width}x${height} is above the ${maxLongSide}x${maxShortSide} limit`,
+    );
+    this.details = { width, height, maxLongSide, maxShortSide };
+  }
+}
+
+/**
+ * No worker had enough free disk for the job for too long. Permanent: the asset fails, and
+ * operators are alerted (the worker's disk is too small for the upload limit).
+ */
+export class InsufficientWorkerDiskError extends DomainError {
+  readonly code = 'INSUFFICIENT_WORKER_DISK';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(
+    taskId: string,
+    neededBytes: number,
+    freeBytes: number,
+    waitedMs: number,
+  ) {
+    super(
+      `Task ${taskId}: no worker had ${neededBytes} bytes free (last saw ${freeBytes}) for ${Math.round(waitedMs / 60_000)} min`,
+    );
+    this.details = { neededBytes, freeBytes, waitedMs };
+  }
+}

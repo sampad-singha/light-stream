@@ -336,6 +336,8 @@ originals/{assetId}/source                          ← private original
 outputs/{assetId}/v{profileVersion}/master.m3u8     ← video
 outputs/{assetId}/v{profileVersion}/{rendition}/index.m3u8
 outputs/{assetId}/v{profileVersion}/{rendition}/seg_{n}.m4s (+ init.mp4)
+outputs/{assetId}/v{profileVersion}/{rendition}/video.mp4  ← encoded rendition (before packaging)
+outputs/{assetId}/v{profileVersion}/audio/audio.m4a  ← the shared audio track
 outputs/{assetId}/v{profileVersion}/poster.jpg
 outputs/{assetId}/v{profileVersion}/thumbs/...
 outputs/{assetId}/file/{safeFileName}               ← documents / files
@@ -353,7 +355,8 @@ Define the layout in one module. Main never sees or stores these keys.
 | Browser closes after upload, before any "complete" call | The session expires and is cleaned up; the user uploads again. (A single PUT may still be confirmed by its object event, the backup trigger.) |
 | Upload never happens | Session expires, the asset becomes `expired`, and any partial multipart upload is aborted |
 | The same object event arrives twice | The inbox drops the duplicate, so only one job runs |
-| A worker dies mid-transcode | The stalled job is re-queued once its lock expires and resumes from its last checkpoint or rendition (ADR 018) |
+| A worker dies mid-transcode | Only that rendition's job is re-queued once its lock expires; the other renditions keep their results (ADRs 018, 020) |
+| A worker runs short of disk | The video job waits in the queue without using an attempt; after 6 h it fails with `INSUFFICIENT_WORKER_DISK` and an alert |
 | A job hangs | Its timeout aborts the work (child processes are killed) and the attempt fails with `PROCESSING_TIMEOUT`; it is retried if attempts remain |
 | Redis is flushed | The reconciler re-enqueues `queued`/`processing` assets from the DB |
 | A job keeps failing | After the final retry the asset is `failed` with an `errorCode`, Main is notified, and an admin can retry |

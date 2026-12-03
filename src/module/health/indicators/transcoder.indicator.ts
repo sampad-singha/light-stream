@@ -5,8 +5,9 @@ import { TranscoderPort } from '../../../common/media/transcoder.port.js';
 import type { Env } from '../../../config/env.schema.js';
 
 /**
- * ffprobe for the worker's readiness (ADR 019). `TranscoderPort` exists only in the worker
- * (`FfmpegModule`), so in the api this indicator doesn't apply.
+ * FFmpeg for the worker's readiness (ADRs 019, 020): the tools run, with zimg, libx264 and
+ * aac. `TranscoderPort` exists only in the worker (`FfmpegModule`), so in the api this
+ * indicator doesn't apply.
  */
 @Injectable()
 export class TranscoderHealthIndicator {

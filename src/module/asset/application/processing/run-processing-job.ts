@@ -53,7 +53,7 @@ export class RunProcessingJob {
     const assetId = await this.start(run.id);
     if (!assetId) return;
 
-    await handler({
+    const outcome = await handler({
       jobId: run.id,
       assetId,
       pipeline,
@@ -61,6 +61,10 @@ export class RunProcessingJob {
       maxAttempts: run.maxAttempts,
       signal: run.signal,
     });
+    if (outcome === 'handed_off') {
+      this.logger.log(`Job ${run.id} continues in its child jobs`);
+      return;
+    }
 
     await this.transaction.run(async () => {
       const job = await this.jobs.findById(run.id);

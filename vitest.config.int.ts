@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defineConfig } from 'vitest/config';
 import {
   TEST_JOB_QUEUE_PREFIX,
@@ -29,6 +31,8 @@ export default defineConfig({
       // Workers only process jobs in tests that start them (consumer.start()), so other suites
       // see their assets stay `queued`.
       JOB_CONSUMERS_ENABLED: 'false',
+      // Its own scratch directory, so tests can check that jobs leave nothing behind.
+      WORKER_TEMP_DIR: join(tmpdir(), 'light-stream-test-work'),
       STORAGE_ORIGINALS_BUCKET: buckets.originals,
       STORAGE_OUTPUTS_BUCKET: buckets.outputs,
       // The smallest multipart layout S3 allows, so multipart tests upload ~11 MiB, not 130.

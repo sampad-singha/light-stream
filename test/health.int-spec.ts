@@ -107,9 +107,9 @@ describe('worker readiness and ffprobe (ADR 019)', () => {
         () => request(worker.getHttpServer()).get('/health/ready').expect(200),
         { timeout: 5_000, interval: 100 },
       );
-      expect(fromWorker.body.info).toMatchObject({ ffprobe: { status: 'up' } });
+      expect(fromWorker.body.info).toMatchObject({ ffmpeg: { status: 'up' } });
       const fromApi = await ready(api);
-      expect(fromApi.body.info).not.toHaveProperty('ffprobe');
+      expect(fromApi.body.info).not.toHaveProperty('ffmpeg');
     } finally {
       await worker.close();
       await api.close();
@@ -138,7 +138,7 @@ describe('worker readiness and ffprobe (ADR 019)', () => {
         .get('/health/ready')
         .expect(503);
 
-      expect(res.body.error).toMatchObject({ ffprobe: { status: 'down' } });
+      expect(res.body.error).toMatchObject({ ffmpeg: { status: 'down' } });
     } finally {
       await app.close();
     }

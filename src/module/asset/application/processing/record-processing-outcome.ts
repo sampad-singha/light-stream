@@ -32,9 +32,17 @@ export class RecordProcessingFailure {
     info: JobInfo,
     failure: { error: unknown; final: boolean },
   ): Promise<FailureOutcome> {
+    return this.record(info.id, failure);
+  }
+
+  /** The same, by processing job id (a video's finalize job or one of its tasks failed). */
+  record(
+    processingJobId: string,
+    failure: { error: unknown; final: boolean },
+  ): Promise<FailureOutcome> {
     const errorCode = processingErrorCode(failure.error);
     return this.transaction.run(async (): Promise<FailureOutcome> => {
-      const job = await this.jobs.findById(info.id);
+      const job = await this.jobs.findById(processingJobId);
       if (!job || job.isFinished) return { kind: 'ignored' };
       const now = this.clock.now();
 

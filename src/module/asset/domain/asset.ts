@@ -192,6 +192,11 @@ export class Asset {
     };
   }
 
+  /** The encoding profile its video outputs are made with (`v{version}/`). */
+  useProfileVersion(version: number, at: Date): void {
+    this.props = { ...this.props, profileVersion: version, updatedAt: at };
+  }
+
   /** Events recorded since the last save, oldest first. */
   get pendingEvents(): readonly AssetStatusChanged[] {
     return this.pending;

@@ -30,7 +30,7 @@ export class HealthController {
 
   /**
    * Readiness: hard dependencies are reachable. Answers 503 when any check fails. The
-   * worker also needs ffprobe (ADR 019).
+   * worker also needs FFmpeg with what encoding uses (ADRs 019, 020).
    */
   @Get('ready')
   @HealthCheck()
@@ -40,7 +40,7 @@ export class HealthController {
       () => this.redis.isHealthy('redis'),
       () => this.storage.isHealthy('storage'),
       ...(this.transcoder.applies
-        ? [() => this.transcoder.isHealthy('ffprobe')]
+        ? [() => this.transcoder.isHealthy('ffmpeg')]
         : []),
     ]);
   }

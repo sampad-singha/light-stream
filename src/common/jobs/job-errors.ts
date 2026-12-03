@@ -40,6 +40,20 @@ export class JobInterruptedError extends DomainError {
   }
 }
 
+/**
+ * Thrown by a consumer that can't run the job yet (not enough disk): the job goes back to
+ * its queue for `delayMs` without using an attempt (ADR 020).
+ */
+export class JobDeferral extends Error {
+  constructor(
+    readonly delayMs: number,
+    reason: string,
+  ) {
+    super(reason);
+    this.name = 'JobDeferral';
+  }
+}
+
 /** Abort reason when the worker shuts down: the job goes back to its queue, no attempt used. */
 export class WorkerShutdownError extends Error {
   constructor() {

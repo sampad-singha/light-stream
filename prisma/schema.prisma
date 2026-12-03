@@ -148,12 +148,52 @@ model ProcessingJob {
   createdAt   DateTime            @map("created_at") @db.Timestamptz(3)
   updatedAt   DateTime            @map("updated_at") @db.Timestamptz(3)
 
-  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  asset Asset            @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  tasks ProcessingTask[]
 
   @@index([assetId])
   // Lost-job reconciler: queued/running jobs stuck past a timeout.
   @@index([status, updatedAt])
   @@map("processing_jobs")
+}
+
+// ── Processing task (a video's renditions and audio, ADR 020) ────────────────
+
+enum ProcessingTaskKind {
+  rendition
+  audio
+
+  @@map("processing_task_kind")
+}
+
+/// One child job of a processing job: its id is also the queue job id (`job_…-720p`).
+model ProcessingTask {
+  id                  String              @id
+  processingJobId     String              @map("processing_job_id")
+  kind                ProcessingTaskKind
+  /// `1080p`…, or `audio`.
+  name                String
+  status              ProcessingJobStatus
+  attempts            Int                 @default(0)
+  /// 0–100.
+  progress            Int                 @default(0)
+  /// Share of the job's progress: output pixels per frame (0 for audio).
+  weight              Int
+  /// What to produce, fixed when planned.
+  spec                Json
+  /// What was produced (sizes, measured bitrates).
+  result              Json?
+  errorCode           String?             @map("error_code")
+  waitingForDiskSince DateTime?           @map("waiting_for_disk_since") @db.Timestamptz(3)
+  startedAt           DateTime?           @map("started_at") @db.Timestamptz(3)
+  finishedAt          DateTime?           @map("finished_at") @db.Timestamptz(3)
+  createdAt           DateTime            @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime            @map("updated_at") @db.Timestamptz(3)
+
+  processingJob ProcessingJob @relation(fields: [processingJobId], references: [id], onDelete: Cascade)
+
+  @@index([processingJobId])
+  @@map("processing_tasks")
 }
 
 // ── Asset output ─────────────────────────────────────────────────────────────

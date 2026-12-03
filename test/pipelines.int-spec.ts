@@ -1,13 +1,9 @@
 /**
  * The processing pipelines (Task 8, ADR 019) end to end: real uploads to MinIO, the real
- * worker module with production pipelines (plus video, which production registers only in
- * Task 9), BullMQ on the test Redis, and FFmpeg from PATH.
+ * worker module with production pipelines, BullMQ on the test Redis. Video has its own suite
+ * (test/video.int-spec.ts).
  */
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -85,7 +81,6 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
   let consumer: ProcessingJobConsumer;
   let settings: PipelineSettings;
   let queues: Record<'document' | 'image' | 'video', Queue>;
-  let fixtures: string;
   const logs: Record<'log' | 'warn' | 'error' | 'debug', string[]> = {
     log: [],
     warn: [],
@@ -101,7 +96,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
         factory: (config: ConfigService<Env, true>) =>
           (settings = pipelineSettingsFromEnv(config)),
       })
-      // Production pipelines, plus video (production registers it in Task 9).
+      // Production pipelines, plus video (production registers it in Task 10).
       .overrideProvider(PipelineHandlers)
       .useFactory({
         inject: [ProcessingPipelines],
@@ -132,7 +127,6 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
       image: new Queue('image', connection),
       video: new Queue('video', connection),
     };
-    fixtures = mkdtempSync(join(tmpdir(), 'pipelines-'));
   });
 
   beforeEach(async () => {
@@ -162,7 +156,6 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
 
   afterAll(async () => {
     await Promise.all(Object.values(queues).map((q) => q.close()));
-    rmSync(fixtures, { recursive: true, force: true });
     await moduleRef.close();
   });
 
@@ -750,88 +743,6 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
           'finalizing',
         ]);
       }, 60_000);
-    });
-  });
-
-  describe('video (validation and metadata; transcoding is Task 9)', () => {
-    function makeVideo(): Buffer {
-      const file = join(fixtures, 'clip.mp4');
-      execFileSync(process.env.FFMPEG_PATH ?? 'ffmpeg', [
-        '-v',
-        'error',
-        '-y',
-        '-f',
-        'lavfi',
-        '-i',
-        'testsrc=duration=2:size=320x240:rate=25',
-        '-f',
-        'lavfi',
-        '-i',
-        'sine=frequency=440:duration=2',
-        '-c:v',
-        'libx264',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'aac',
-        '-shortest',
-        file,
-      ]);
-      return readFileSync(file);
-    }
-
-    it('probes a video with ffprobe through a presigned GET', async () => {
-      const { assetId, jobId } = await uploaded(
-        'video',
-        'video/mp4',
-        'clip.mp4',
-        makeVideo(),
-      );
-      consumer.start();
-
-      const state = await processed(assetId, jobId);
-
-      expect(state.asset).toMatchObject({
-        status: 'processing', // Task 9 takes it from here
-        detectedContentType: 'video/mp4',
-        metadata: expect.objectContaining({
-          width: 320,
-          height: 240,
-          videoCodec: 'h264',
-          audioCodec: 'aac',
-          frameRate: 25,
-          rotation: 0,
-        }),
-      });
-      const duration = (state.asset.metadata as { durationSeconds: number })
-        .durationSeconds;
-      expect(duration).toBeGreaterThan(1.9);
-      expect(duration).toBeLessThan(2.2);
-      expect(steps(state.job)).toEqual(['validation', 'metadata_extraction']);
-    });
-
-    it('fails a damaged video with CORRUPT_FILE, on the first attempt', async () => {
-      // An MP4 signature (ftyp box) followed by garbage: the type checks pass, ffprobe can't read it.
-      const broken = Buffer.concat([
-        Buffer.from([0x00, 0x00, 0x00, 0x18]),
-        Buffer.from('ftypisom\u0000\u0000\u0002\u0000isomiso2'),
-        Buffer.alloc(4096, 0x5a),
-      ]);
-      const { assetId, jobId } = await uploaded(
-        'video',
-        'video/mp4',
-        'broken.mp4',
-        broken,
-      );
-      consumer.start();
-
-      const state = await processed(assetId, jobId);
-
-      expect(state.asset).toMatchObject({
-        status: 'failed',
-        errorCode: 'CORRUPT_FILE',
-      });
-      expect(state.job.attempts).toBe(1);
     });
   });
 });

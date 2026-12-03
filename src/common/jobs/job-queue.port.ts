@@ -23,12 +23,27 @@ export interface JobToEnqueue {
   type: string;
   /** Only "do X for Y": the database holds the state (plan rule 2). */
   payload: JobPayload;
+  /** This job's own timeout per attempt, instead of its queue's (e.g. from a video's length). */
+  timeoutMs?: number;
+}
+
+/**
+ * A fan-out: the children run independently (each with its own retries), and the parent runs
+ * once every child has succeeded. A child that fails for good fails the parent too, which
+ * then never runs (ADR 020).
+ */
+export interface JobFlow {
+  parent: JobToEnqueue;
+  children: readonly JobToEnqueue[];
 }
 
 /** Port: puts jobs on queues. Both runtimes use it. */
 export abstract class JobQueue {
   /** Resolves once the queue holds the job (or already held it). */
   abstract enqueue(job: JobToEnqueue): Promise<void>;
+
+  /** Enqueues a whole flow. Ids the queue still holds are left as they are. */
+  abstract enqueueFlow(flow: JobFlow): Promise<void>;
 }
 
 /** A job as handed to a consumer. */

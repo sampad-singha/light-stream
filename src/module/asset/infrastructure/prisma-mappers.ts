@@ -9,6 +9,7 @@ import type {
   AssetType as DbAssetType,
   ProcessingJobStatus as DbJobStatus,
   ProcessingPipeline as DbPipeline,
+  ProcessingTaskKind as DbTaskKind,
   UploadMode as DbUploadMode,
   UploadSessionState as DbSessionState,
 } from '../../../generated/prisma/enums.js';
@@ -18,6 +19,7 @@ import type {
   ProcessingJobStatus,
   ProcessingPipeline,
 } from '../domain/processing-job.js';
+import type { ProcessingTaskKind } from '../domain/processing-task.js';
 import type {
   UploadMode,
   UploadSessionState,
@@ -128,6 +130,11 @@ export const outputKindCodec = codec<AssetOutputKind, DbOutputKind>(
     image_original: 'image_original',
     image_variant: 'image_variant',
   },
+);
+
+export const taskKindCodec = codec<ProcessingTaskKind, DbTaskKind>(
+  { rendition: 'rendition', audio: 'audio' },
+  { rendition: 'rendition', audio: 'audio' },
 );
 
 /** JSON columns hold plain objects; anything else (never written by us) reads as empty. */

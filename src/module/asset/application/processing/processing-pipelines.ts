@@ -12,8 +12,12 @@ import { ImageVariantsStep } from './steps/image-variants.step.js';
 import { MetadataStep } from './steps/metadata.step.js';
 import { PublishStep } from './steps/publish.step.js';
 import { ValidationStep } from './steps/validation.step.js';
+import { TranscodingStep } from './video/transcoding.step.js';
 
-/** Pipelines that run in production today. Video joins in Task 9, with transcoding. */
+/**
+ * Pipelines that run in production today. Video joins in Task 10, once its assets can
+ * become `ready` (playable HLS); until then its jobs wait in the video queue.
+ */
 export const PRODUCTION_PIPELINES: readonly ProcessingPipeline[] = [
   'document',
   'image',
@@ -28,7 +32,7 @@ export const PRODUCTION_PIPELINES: readonly ProcessingPipeline[] = [
  * | document | validation → metadata_extraction → publishing → finalizing |
  * | image | validation → metadata_extraction → image_variants → publishing → finalizing |
  * | file | validation → metadata_extraction → content_scan → publishing → finalizing |
- * | video | validation → metadata_extraction → (Task 9: transcoding…) |
+ * | video | validation → metadata_extraction → transcoding, then child jobs (ADR 020) |
  */
 @Injectable()
 export class ProcessingPipelines {
@@ -40,6 +44,7 @@ export class ProcessingPipelines {
     private readonly imageVariants: ImageVariantsStep,
     private readonly publishing: PublishStep,
     private readonly finalizing: FinalizeStep,
+    private readonly transcoding: TranscodingStep,
   ) {}
 
   steps(pipeline: ProcessingPipeline): readonly PipelineStep[] {
@@ -68,18 +73,26 @@ export class ProcessingPipelines {
           this.finalizing,
         ];
       case 'video':
-        // TODO(Task 9): transcoding, then packaging and thumbnails (Task 10), then finalizing.
-        return [this.validation, this.metadata];
+        // Then each rendition and the audio run as child jobs, and the finalize job carries on
+        // (RunVideoFinalize): packaging, thumbnails and `ready` come in Task 10.
+        return [this.validation, this.metadata, this.transcoding];
     }
   }
 
   handler(pipeline: ProcessingPipeline): PipelineHandler {
     const steps = this.steps(pipeline);
+    if (pipeline === 'video') {
+      // The job goes on in its child jobs; their finalize job finishes it.
+      return async (run) => {
+        await this.runner.run(steps, run);
+        return 'handed_off';
+      };
+    }
     return (run) => this.runner.run(steps, run);
   }
 
   /**
-   * The handlers production registers. Video isn't among them until Task 9, so the video
+   * The handlers production registers. Video isn't among them until Task 10, so the video
    * queue isn't consumed and its jobs wait.
    */
   registry(): PipelineHandlerRegistry {

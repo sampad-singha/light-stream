@@ -2,6 +2,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
+import { envShape } from '../../src/config/env.schema.js';
 
 const OUT_DIR = resolve('node_modules/.cache/job-worker-process');
 
@@ -44,10 +45,12 @@ export interface WorkerProcess {
 /**
  * Starts the compiled worker on the test database, buckets and queues, consuming.
  * `mode`: `hang` runs a handler that never finishes; `hang-on-publish` runs the real
- * pipelines but never finishes the publishing step's copy.
+ * pipelines but never finishes the publishing step's copy; `hang-on-rendition` runs the real
+ * pipelines, video included, but never finishes encoding the rendition named in
+ * `WORKER_HANG_RENDITION`.
  */
 export function spawnWorkerProcess(
-  mode: 'hang' | 'hang-on-publish',
+  mode: 'hang' | 'hang-on-publish' | 'hang-on-rendition',
   env: Record<string, string> = {},
 ): WorkerProcess {
   const child = spawn(
@@ -55,13 +58,7 @@ export function spawnWorkerProcess(
     [join(OUT_DIR, 'out/test/support/job-worker-process.js')],
     {
       env: {
-        // Nest's config module wrote parsed values (durations in ms, no unit) back into this
-        // process's env; the child must parse the originals or defaults instead.
-        ...Object.fromEntries(
-          Object.entries(process.env).filter(
-            ([key]) => !key.startsWith('JOB_') || key === 'JOB_QUEUE_PREFIX',
-          ),
-        ),
+        ...childEnv(),
         WORKER_PROCESS_MODE: mode,
         JOB_CONSUMERS_ENABLED: 'true',
         JOB_LOCK_DURATION: '1s',
@@ -84,4 +81,24 @@ export function spawnWorkerProcess(
       await exited;
     },
   };
+}
+
+/**
+ * This process's environment, minus values the child couldn't read back: Nest's config
+ * module writes the parsed values of unset variables into process.env (a duration's
+ * default as bare milliseconds, which needs a unit to parse). Each declared variable whose
+ * value doesn't pass its own schema is left out, so the child computes it again.
+ */
+function childEnv(): Record<string, string> {
+  const shape = envShape.shape as Record<
+    string,
+    { safeParse(value: unknown): { success: boolean } }
+  >;
+  return Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined &&
+        (!(entry[0] in shape) || shape[entry[0]]!.safeParse(entry[1]).success),
+    ),
+  );
 }

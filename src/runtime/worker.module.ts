@@ -8,6 +8,7 @@ import { MediaModule } from '../lib/media/media.module.js';
 import { ObjectEventsModule } from '../lib/object-events/object-events.module.js';
 import { RedisModule } from '../lib/redis/redis.module.js';
 import { StorageModule } from '../lib/storage/storage.module.js';
+import { WorkspaceModule } from '../lib/workspace/workspace.module.js';
 import { AssetEventsModule } from '../module/asset/asset-events.module.js';
 import { AssetJobsModule } from '../module/asset/asset-jobs.module.js';
 import { AssetModule } from '../module/asset/asset.module.js';
@@ -31,6 +32,7 @@ import { ReliabilityModule } from '../module/reliability/reliability.module.js';
     JobsModule,
     MediaModule,
     FfmpegModule,
+    WorkspaceModule,
     HealthModule,
     AssetModule,
     ReliabilityModule,

@@ -14,7 +14,8 @@ and the reasons behind decisions are in [docs/adr/](docs/adr/).
 | 6 | Task 6 — Object events (backup trigger for uploads) | Done (2026-12-01) |
 | 7 | Task 7 — Job queue infrastructure | Done (2026-12-01) |
 | 8 | Task 8 — Validation and metadata pipeline (all file types) | Done (2026-12-02) |
-| 9 | Task 9 — Video transcoding | Next |
+| 9 | Task 9 — Video transcoding | Done (2026-12-03) |
+| 10 | Task 10 — HLS packaging and thumbnails | Next |
 
 **Work needed on Main's side** is tracked in [its own section](#work-needed-on-mains-side) below.
 
@@ -1095,6 +1096,191 @@ The direct-to-storage pattern: the browser triggers completion, and the server c
    - HDR or 10-bit sources: tone-map to 8-bit SDR, or reject?
 7. **Progress:** update `ProcessingJob.progress` how often (every 5 %, or every 10 s)? Outbox events only on step changes, as planned?
 
+## Phase 9 — Video transcoding
+
+**Completed:** 2026-12-03 · **Plan task:** 9 · **Milestone:** M3 (Media ready), in progress
+
+### Answers that shaped this phase
+- **Encoding profile v1** (versioned config):
+  - renditions 1080p/720p/480p/360p by the short side, never larger than the source, aspect ratio kept
+  - H.264 High 8-bit yuv420p, veryfast
+  - capped CRF 23, with maxrate 5/3/1.5/0.8 Mbps and bufsize 2 × maxrate
+  - source fps capped at 30, constant frame rate
+  - one shared AAC-LC 128 kbps stereo 48 kHz track, none when the source has no audio
+  - rotation applied
+  - measured peak and average bitrate recorded per rendition
+- **Keyframes:** every 2 s, aligned, no scene cuts; 6 s segments in Task 10.
+- **Jobs:**
+  - one child per rendition, one for audio, one finalize: `job_…-1080p`, `job_…-audio`, `job_…-finalize`
+  - each child retries alone
+  - timeout `duration × 2 + 15 min`, 30 min to 12 h
+  - a 10-minute stall watchdog (transient)
+- **Source:** downloaded (streamed) to each job's workspace, never read over a presigned URL. The workspace is deleted in `finally`, with a startup sweep.
+- **Disk:**
+  - source × 2 + 5 GB free, else a 2 min delay with jitter, no attempt used
+  - after 6 h in total, `INSUFFICIENT_WORKER_DISK` with an alert
+  - document 60 GB for video workers
+- **Limits (permanent):**
+  - `DURATION_TOO_LONG` (over 6 h)
+  - `RESOLUTION_TOO_HIGH` (above 4K, either orientation)
+  - HDR/10-bit converted to 8-bit SDR with zscale, verified at startup
+  - no video stream or unreadable → `CORRUPT_FILE`
+- **Progress:**
+  - written at most every 10 s, when it changed
+  - weighted by output pixels
+  - it feeds the watchdog
+  - webhooks only on stage changes
+
+### Delivered
+
+**Queue port and adapter** (`src/common/jobs/`, `src/lib/jobs/`)
+- **`JobToEnqueue.timeoutMs`:** a job's own timeout. It is stored in the BullMQ data and hidden from consumers.
+- **`JobQueue.enqueueFlow`:** a parent that runs once every child has succeeded (BullMQ `FlowProducer`). Children have `failParentOnFailure`; ids the queue holds are left alone.
+- **`JobDeferral`:** a consumer throws it to put the job back after a delay, **without using an attempt**. The adapter moves the job to delayed and throws BullMQ's `DelayedError`.
+
+**FFmpeg** (`TranscoderPort`, `FfmpegTranscoder`)
+- **`encodeVideo`:**
+  - the filters `fps`, `scale` (lanczos) and `setsar=1`; for HDR, zscale linearise → Hable tone map → BT.709; then `format=yuv420p`
+  - libx264 High, CRF, maxrate and bufsize
+  - forced keyframes every 2 s, GOP = 2 s of frames, `sc_threshold 0`, CFR
+  - `-progress pipe:1`
+- **`encodeAudio`:** AAC-LC, stereo, 48 kHz.
+- **`measureBitrate`:** streams ffprobe's packet list, giving the average and the peak per 6 s window.
+- **The probe** now reports colour (transfer, primaries, matrix, range), bit depth, pixel aspect ratio, and the frame rate as a rational.
+- **A stall watchdog on every encode:** no advance of FFmpeg's position for `FFMPEG_STALL_TIMEOUT` kills it, as `TRANSCODE_STALLED` (transient).
+- **The startup and readiness check** now also requires the zscale (zimg), tonemap, fps and scale filters and the libx264 and aac encoders. The readiness key is renamed `ffprobe` → `ffmpeg`.
+
+**Workspaces** (`Workspaces` port, `LocalWorkspaces` in `src/lib/workspace/`, worker only)
+- **One directory per job:** `{host}.{pid}.{label}` under `WORKER_TEMP_DIR`.
+- **Free bytes** come from `statfs`.
+- **A startup sweep** removes workspaces whose process is gone (on this host).
+
+**Domain and data**
+- **Encoding profile v1** in `src/config/encoding-profiles.ts`, chosen by `VIDEO_PROFILE_VERSION`.
+- **`planRenditions`:** rungs by the short side, no upscale, even sides, a single rendition at the source's own size below every rung. With `outputFrameRate` (capped at 30).
+- **`ProcessingTask`** entity and the `processing_tasks` table (migration `20261203120000_processing_tasks`): status, attempts, progress, weight (pixels), spec, result, and `waitingForDiskSince`.
+- **New permanent errors:** `DURATION_TOO_LONG`, `RESOLUTION_TOO_HIGH`, `INSUFFICIENT_WORKER_DISK`.
+- **`Asset.useProfileVersion`**, and **object keys** `renditionVideo` (`…/v{n}/{rendition}/video.mp4`) and `audioTrack` (`…/v{n}/audio/audio.m4a`).
+
+**Video pipeline** (`src/module/asset/application/processing/video/`)
+- **The metadata step** records:
+  - the size as displayed (rotation applied, non-square pixels stretched)
+  - HDR, bit depth and the colour tags
+  - the frame rate as a rational
+
+  It enforces the duration and resolution limits; no video stream is now `CORRUPT_FILE`.
+- **`TranscodingStep`:**
+  - plans the renditions and the audio from the profile, with tone mapping for HDR
+  - commits the task rows **before** enqueueing the flow, with the timeout from the duration
+  - records `profileVersion`
+
+  The video handler returns `handed_off`: the processing job stays `running`.
+- **`RunVideoTask`:**
+  1. disk admission
+  2. start the task
+  3. a streamed download into the workspace
+  4. encode (throttled progress)
+  5. measure, upload
+  6. the task succeeds and the job's progress is refreshed
+
+  The workspace is removed in `finally`. A task whose processing job already finished does nothing.
+- **`RecordTaskFailure`:** a retried task waits `queued` with its errorCode; a final failure fails the task, the processing job and the asset, in one transaction.
+- **`RunVideoFinalize`:** runs once every child has succeeded; its step `renditions_recorded` writes the renditions' facts and `audioTrack` into the asset's metadata, and sets progress to 100. Packaging, thumbnails and `ready` follow in Task 10.
+- **Progress:**
+  - `ProgressReporter`: at most every `PROGRESS_WRITE_INTERVAL`, only on change, never 100 mid-encode
+  - the job's progress is the pixel-weighted average of its renditions, computed in one SQL statement
+- **The consumer** dispatches `video.rendition`, `video.audio` and `video.finalize`; failures and releases are routed per type.
+- **Video is still not registered in production** (it joins in Task 10, when assets can become `ready`). Video jobs wait.
+
+**Config:**
+- **New:** `VIDEO_PROFILE_VERSION`, `VIDEO_MAX_DURATION`, `VIDEO_MAX_LONG_SIDE`/`SHORT_SIDE`, `TRANSCODE_TIMEOUT_*`, `FFMPEG_STALL_TIMEOUT`, `WORKER_TEMP_DIR`, `VIDEO_DISK_*`, `PROGRESS_WRITE_INTERVAL`.
+- **Checks:** the profile version must exist, and the minimum timeout must not exceed the maximum.
+- **Split:** the schema's shape (`envShape`) is exported apart from the cross-field checks.
+
+**Tests and tooling**
+- **`test/support/worker-process.ts`:**
+  - passes the child only the env values it can parse back. Nest writes parsed defaults, such as a duration in ms with no unit, into `process.env`.
+  - a new mode, `hang-on-rendition`
+- **Integration tests use their own `WORKER_TEMP_DIR`.**
+
+### Decisions recorded
+- [ADR 020](docs/adr/020-video-transcoding.md): encoding profile v1 in full, fan-out and fan-in, timeouts and the watchdog, workspaces, disk admission, limits, progress, the FFmpeg build requirements.
+- [docs/processing.md](docs/processing.md):
+  - the video pipeline
+  - **video workers** (disk: at least 60 GB, the alert line, one `WORKER_TEMP_DIR` per worker, CPU and concurrency, timeouts)
+  - the new config and error codes
+  - the stricter FFmpeg check
+- Also updated: plan Task 9, README §11 (the rendition and audio keys) and §12 (a worker dying mid-transcode, a worker short of disk), `.env.example`.
+
+### Verification
+- `npm test`: **530 of 530** pass. New:
+  - **rendition planning:** 1080p landscape → 4 rungs; 720p → 3; 1066×600 → 480p and 360p; portrait 720×1280 → 720×1280, 480×854, 360×640; even sides; a tiny source → one rendition
+  - **the frame-rate cap:** 60 → 30, 30000/1001 kept
+  - **profile v1's values**
+  - **FFmpeg arguments:** High, capped CRF, the keyframe flags, GOP 60 for 30 and 29.97 fps, the tone-mapping chain, BT.709 tags
+  - **the AAC arguments**
+  - **bitrate windows:** average, peak, a partial last window, B-frame order, junk lines
+  - **probe colour, bit depth and pixel aspect**
+  - **timeout bounds**
+  - **progress throttling:** the interval, only on change, never 100, a failed write
+  - **the task entity**
+  - **workspaces:** open and remove, a clean reopen, a sweep of dead-process directories only, free bytes
+  - **config**
+- `npm run test:int`: **216 of 216** pass, including **11 video tests** on generated clips with real FFmpeg 9.1:
+  - **1080p landscape** (5 s, 25 fps, with audio): 1080p/720p/480p/360p plus audio, all on the first attempt
+    - each rendition is H.264 High yuv420p, 25 fps, video only, at the planned size, **with keyframes at 0, 2 and 4 s**
+    - the audio is AAC-LC, stereo, 48 kHz
+    - average and peak bitrates are recorded (peak ≥ average), and the job's progress is 100
+    - the finalize job completed, and **`WORKER_TEMP_DIR` is empty**
+  - **a 720p 60 fps source:** only 720p/480p/360p, **at 30 fps**, keyframes at 0 and 2 s
+  - **a phone video** (1280×720 stored, 90° rotation): metadata 720×1280; renditions 720×1280, 480×854 and 360×640, **with no rotation left**
+  - **HDR 10-bit PQ BT.2020:** metadata `hdr: true`, `bitDepth: 10`; the output is **yuv420p, High, BT.709**
+  - **no audio:** one rendition, no audio task, `audioTrack: false`, success
+  - **over the duration limit** → `DURATION_TOO_LONG`; **4096×2160** → `RESOLUTION_TOO_HIGH`. Both fail on the first attempt, with nothing planned.
+  - **short disk:**
+    - the child goes back to the queue: `queued`, attempts 0, `attemptsMade` 0, `waitingForDiskSince` set
+    - once there is disk, it runs (attempts 1)
+  - **too long without disk:** `INSUFFICIENT_WORKER_DISK` (task attempts 0, the asset failed), and the `ALERT` line logged at error
+  - **a real worker process killed while encoding 480p:**
+    - only 480p runs again (attempts 2, `stalledCounter` 1); the renditions already done keep attempts 1
+    - finalize ran after the last child finished
+    - the sweep removed the dead process's workspace, and `WORKER_TEMP_DIR` ends empty
+  - **the stall watchdog:** an FFmpeg reading an input that never arrives is killed within seconds, as `TRANSCODE_STALLED` (not permanent)
+- `npm run test:storage`: 34 of 34 pass.
+- Lint (0 warnings), Prettier, `tsc`, build and `openapi:check` are clean (no API change). The migration applies, with no drift.
+- **The worker image** builds and, against the local stack, answers readiness 200 with `ffmpeg: up`: the pinned `mwader/static-ffmpeg:9.1` has zscale, tonemap, libx264 and aac (checked directly as well).
+
+### Known gaps
+- **Videos aren't processed in production yet.** The video pipeline joins once Task 10 can make assets `ready`. Until then, video assets stay `queued`.
+- **Every child downloads the whole source,** as decided: a video with four renditions and audio is downloaded five times.
+- **One disk check per job:** two video workers sharing a volume could each see the same free space. One worker per volume, as documented.
+- **The 6 h disk wait counts from the first deferral,** in total, and is never reset.
+- **The disk alert is a log line** until Task 15 adds metrics.
+- **HDR:** PQ and HLG take the same Hable tone map (`npl=100`). Dolby Vision without a compatible base layer isn't handled specially.
+- **No test feeds a real variable-frame-rate source.** CFR output comes from the `fps` filter and `-fps_mode cfr`.
+- **The peak bitrate assumes Task 10 cuts 6 s segments on the 2 s keyframes,** with windows aligned to 0.
+- **The watchdog only sees a lack of progress.** An encode that crawls but keeps moving is stopped by the job timeout instead.
+- **The encoded MP4s sit under `outputs/` with immutable caching.** Task 10 decides whether to keep them after packaging.
+- **The integration suite takes longer** (about 2.5 min) because of the video encodes.
+
+### Open questions for Phase 10 (HLS packaging and thumbnails)
+1. **Packager:** FFmpeg's HLS muxer with fMP4 segments (already pinned and checked), or a dedicated packager such as Shaka Packager or Bento4? I'd use FFmpeg: no new tool to pin.
+2. **Playlists:**
+   - VOD playlists with `#EXT-X-INDEPENDENT-SEGMENTS`, and `CODECS` and `RESOLUTION` in the master
+   - the audio as one `EXT-X-MEDIA` group, the default
+   - should an audio-only variant also be listed, for very poor networks?
+3. **The intermediate MP4s** (`video.mp4`, `audio.m4a`): delete them after packaging (less storage), or keep them so playlists can be rebuilt without re-encoding?
+4. **Poster:**
+   - which frame (e.g. at 10 % of the duration, at least 1 s in)
+   - format and size (e.g. a JPEG at the largest rendition's size, or 1280 wide)
+   - should black frames be skipped?
+5. **Thumbnail strip (optional in the plan):**
+   - on or off by default?
+   - if on: one frame every N seconds (e.g. 10), tiled into sprites (e.g. 10 × 10 at 160 px wide), with a WebVTT index?
+6. **Encryption:** none for now (the edge path token of Task 12 protects delivery), and AES-128 or SAMPLE-AES later?
+7. **The `ready` event:** which facts it carries for Main. I'd suggest duration, dimensions, renditions (name, size, bitrates), `audioTrack`, and whether a poster and strip exist.
+8. **Production:** register the video pipeline once Task 10 lands, so video assets reach `ready`?
+
 ---
 
 ## Work needed on Main's side
@@ -1169,3 +1355,22 @@ Things the Main (.NET) team must do for the integration. This list grows with ea
    | `FILE_TOO_LARGE` / `SIZE_MISMATCH` | The upload doesn't match what was sent; upload again |
 
 4. **`file` uploads now take an allowlist:** ZIP, CSV, TXT, XLSX, JSON. Other declared types are refused at creation with `422 CONTENT_TYPE_NOT_ALLOWED`. Send the canonical type (`application/zip`, not Windows' `application/x-zip-compressed`).
+
+### From Phase 9: video transcoding
+1. **Video assets still wait** (`queued`) in production. Their processing is switched on with Task 10, when they can become `ready` and playable.
+2. **New `errorCode`s on failed videos:**
+
+   | Code | Meaning for the user |
+   |---|---|
+   | `DURATION_TOO_LONG` | The video is longer than 6 hours |
+   | `RESOLUTION_TOO_HIGH` | The video is above 4K; export it at 4K or lower |
+   | `CORRUPT_FILE` | The video can't be read, or has no picture |
+   | `INSUFFICIENT_WORKER_DISK` | Our side: processing capacity ran out. Retry later; not the user's fault |
+   | `TRANSCODE_STALLED` | Our side, after retries: encoding kept stalling. Retry later |
+
+   The first three are the file's fault: no retry helps, the user must upload a different file.
+3. **Video metadata on the asset** (informational):
+   - `durationSeconds`, `width`/`height` as displayed, `frameRate`, `hdr`
+   - once transcoded, `renditions` (name, size, bitrates) and `audioTrack`
+
+   The playable outputs arrive in Task 10.

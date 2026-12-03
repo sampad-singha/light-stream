@@ -8,6 +8,8 @@ import { ASSET_ID_PATTERN } from './ids.js';
  *   originals/{assetId}/source
  *   outputs/{assetId}/v{profileVersion}/master.m3u8
  *   outputs/{assetId}/v{profileVersion}/{rendition}/index.m3u8 | init.mp4 | seg_{n}.m4s
+ *   outputs/{assetId}/v{profileVersion}/{rendition}/video.mp4      (encoded rendition, Task 9)
+ *   outputs/{assetId}/v{profileVersion}/audio/audio.m4a            (shared audio, Task 9)
  *   outputs/{assetId}/v{profileVersion}/poster.jpg
  *   outputs/{assetId}/v{profileVersion}/thumbs/{name}
  *   outputs/{assetId}/file/{safeFileName}
@@ -110,6 +112,12 @@ export const ObjectKeys = {
     return outputs(`${renditionBase(id, version, rendition)}seg_${index}.m4s`);
   },
 
+  /** One rendition as encoded, before packaging (Task 10 cuts it into HLS segments). */
+  renditionVideo: (id: string, version: number, rendition: string) =>
+    outputs(`${renditionBase(id, version, rendition)}video.mp4`),
+  /** The audio track every rendition shares, before packaging. */
+  audioTrack: (id: string, version: number) =>
+    outputs(`${videoBase(id, version)}audio/audio.m4a`),
   poster: (id: string, version: number) =>
     outputs(`${videoBase(id, version)}poster.jpg`),
 

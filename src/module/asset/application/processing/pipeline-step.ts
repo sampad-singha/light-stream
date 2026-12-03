@@ -8,6 +8,10 @@ export const STEPS = {
   metadataExtraction: 'metadata_extraction',
   contentScan: 'content_scan',
   imageVariants: 'image_variants',
+  /** Video: plans the renditions and audio, and hands them to child jobs (ADR 020). */
+  transcoding: 'transcoding',
+  /** Video, in the finalize job: the renditions' facts, once all are done. */
+  renditionsRecorded: 'renditions_recorded',
   publishing: 'publishing',
   finalizing: 'finalizing',
 } as const;

@@ -17,7 +17,14 @@ import { ImageVariantsStep } from './application/processing/steps/image-variants
 import { MetadataStep } from './application/processing/steps/metadata.step.js';
 import { PublishStep } from './application/processing/steps/publish.step.js';
 import { ValidationStep } from './application/processing/steps/validation.step.js';
+import { RecordRenditionsStep } from './application/processing/video/record-renditions.step.js';
+import { RecordTaskFailure } from './application/processing/video/record-task-outcome.js';
+import { RunVideoFinalize } from './application/processing/video/run-video-finalize.js';
+import { RunVideoTask } from './application/processing/video/run-video-task.js';
+import { TranscodingStep } from './application/processing/video/transcoding.step.js';
+import { VideoSettings } from './application/processing/video/video-settings.js';
 import { pipelineSettingsFromEnv } from './infrastructure/pipeline-settings.from-env.js';
+import { videoSettingsFromEnv } from './infrastructure/video-settings.from-env.js';
 import {
   ProcessingJobConsumer,
   ProcessingJobConsumerSettings,
@@ -25,10 +32,11 @@ import {
 
 /**
  * The processing pipelines and their job consumers (ADR 018, 019). Imported by
- * `WorkerModule` only, like `AssetEventsModule`. Needs `JobWorkers` (`JobsModule`) and the
- * media ports (`MediaModule`, `FfmpegModule`), all global and worker only.
+ * `WorkerModule` only, like `AssetEventsModule`. Needs `JobWorkers` (`JobsModule`), the
+ * media ports (`MediaModule`, `FfmpegModule`) and `Workspaces` (`WorkspaceModule`), all
+ * global and worker only.
  *
- * Production registers the document, image and file pipelines; video waits for Task 9.
+ * Production registers the document, image and file pipelines; video waits for Task 10.
  */
 @Module({
   imports: [AssetModule],
@@ -39,12 +47,20 @@ import {
       useFactory: (config: ConfigService<Env, true>) =>
         pipelineSettingsFromEnv(config),
     },
+    {
+      provide: VideoSettings,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService<Env, true>) =>
+        videoSettingsFromEnv(config),
+    },
     ValidationStep,
     MetadataStep,
     ContentScanStep,
     ImageVariantsStep,
     PublishStep,
     FinalizeStep,
+    TranscodingStep,
+    RecordRenditionsStep,
     PipelineRunner,
     ProcessingPipelines,
     {
@@ -55,6 +71,9 @@ import {
     RunProcessingJob,
     RecordProcessingFailure,
     ReleaseProcessingJob,
+    RunVideoTask,
+    RecordTaskFailure,
+    RunVideoFinalize,
     ProcessingJobConsumer,
     {
       provide: ProcessingJobConsumerSettings,
