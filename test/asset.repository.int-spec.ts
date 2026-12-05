@@ -51,8 +51,9 @@ describe('AssetRepository (Prisma)', () => {
       metadata: {},
       detectedContentType: null,
       errorCode: null,
-      attached: false,
       profileVersion: null,
+      statusChangedAt: T0,
+      lastDetachedAt: null,
       createdAt: T0,
       updatedAt: T0,
     });
@@ -64,7 +65,7 @@ describe('AssetRepository (Prisma)', () => {
     expect(await assets.findById('ast_missing')).toBeNull();
   });
 
-  it('writes one outbox event per status change, with the asset version it produced', async () => {
+  it('writes one outbox event per published status change, with the asset version it produced', async () => {
     const asset = await createdAsset();
     asset.transitionTo('uploaded', { at: T1 });
     asset.transitionTo('queued', { at: T2 });
@@ -87,17 +88,12 @@ describe('AssetRepository (Prisma)', () => {
         assetVersion: 2,
         status: 'pending',
         occurredAt: T1,
-        payload: {
-          assetType: 'video',
-          from: 'pending_upload',
-          status: 'uploaded',
-          errorCode: null,
-        },
-      }),
-      expect.objectContaining({
-        eventType: 'asset.queued',
-        assetVersion: 3,
-        occurredAt: T2,
+        // Exactly the webhook's `data` (ADR 022 §4); queued is internal: no event.
+        payload: { status: 'uploaded', assetType: 'video' },
+        correlationId: null,
+        attempts: 0,
+        nextAttemptAt: T1,
+        deliveryStartedAt: T1,
       }),
     ]);
     expect(events.every((e) => /^evt_[0-9A-Z]{26}$/.test(e.id))).toBe(true);

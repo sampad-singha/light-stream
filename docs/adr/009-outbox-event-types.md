@@ -1,8 +1,14 @@
 # 009 — An outbox event for every status change
 
-- Status: accepted
+- Status: accepted; **amended by ADR 022** (Task 11)
 - Date: 2026-11-28
 - Task: 2
+
+> **Amended in Task 11 (ADR 022 §4):** only the six contract types are written. Reaching
+> `queued` or `deleting` still increments the asset version but writes no event, and the
+> existing rows were deleted. The payload is now exactly the webhook's `data`:
+> `{ status, assetType }`, plus `errorCode`/`errorMessage` on failure and the ready facts on
+> completion; `from` was dropped.
 
 ## Context
 Rule 4 says every status change writes an outbox event, but the webhook contract (README §7.2)

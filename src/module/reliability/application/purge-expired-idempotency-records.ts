@@ -9,7 +9,7 @@ const DEFAULT_BATCH = 1000;
  * Expired records are already ignored by every store operation; this only reclaims space.
  * Safe to run at any time, on any number of instances.
  *
- * TODO(Task 14): schedule it on the `maintenance` queue behind the single-runner lock.
+ * Scheduled daily by the maintenance scheduler, one runner at a time (ADR 025).
  */
 @Injectable()
 export class PurgeExpiredIdempotencyRecords {

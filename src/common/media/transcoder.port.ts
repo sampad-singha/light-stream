@@ -81,14 +81,6 @@ export interface EncodeRun {
   onProgress?: (fraction: number) => void;
 }
 
-export interface MeasuredBitrate {
-  /** Bits per second over the whole stream. */
-  averageBitrate: number;
-  /** The highest bits per second over any window (the HLS segment length): HLS BANDWIDTH. */
-  peakBitrate: number;
-  windowSeconds: number;
-}
-
 /** The tool could read the input but not make sense of it: damaged, or not media at all. */
 export class MediaUnreadableError extends Error {
   constructor(readonly detail: string) {
@@ -110,7 +102,7 @@ export class TranscodeStalledError extends DomainError {
 }
 
 /**
- * Port: media tools (plan Task 9; ADRs 019, 020). Every operation takes the job's abort
+ * Port: media tools (plan Tasks 9–10; ADRs 019–021). Every operation takes the job's abort
  * signal: a timeout or shutdown kills the tool.
  */
 export abstract class TranscoderPort {
@@ -135,12 +127,25 @@ export abstract class TranscoderPort {
     run: EncodeRun & { encoding: AudioEncoding },
   ): Promise<void>;
 
-  /** Average and peak bitrate of a file's video stream, from its packets. */
-  abstract measureBitrate(
-    file: string,
-    windowSeconds: number,
-    signal: AbortSignal,
-  ): Promise<MeasuredBitrate>;
+  /** One frame, at full size, as an image (by the output's extension: `.png`). */
+  abstract captureFrame(input: {
+    source: string;
+    atSeconds: number;
+    output: string;
+    signal: AbortSignal;
+  }): Promise<void>;
+
+  /**
+   * The first frame, then one every `everySeconds`, scaled to `width`, as PNG files in
+   * `outputDir`. Returns their paths in time order.
+   */
+  abstract captureFrames(input: {
+    source: string;
+    everySeconds: number;
+    width: number;
+    outputDir: string;
+    signal: AbortSignal;
+  }): Promise<string[]>;
 
   /** Resolves when the tools are installed, run, and have what encoding needs. */
   abstract checkHealth(): Promise<void>;

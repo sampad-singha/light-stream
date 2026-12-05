@@ -18,8 +18,8 @@ import { StoragePort } from '../src/common/storage/storage.port.js';
 import { PrismaService } from '../src/lib/database/prisma.service.js';
 import { CreateUpload } from '../src/module/asset/application/uploads/create-upload.js';
 import { HandleObjectEvent } from '../src/module/asset/application/uploads/handle-object-event.js';
-import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { WorkerModule } from '../src/runtime/worker.module.js';
+import { deleteOriginals, originalOf } from './support/originals.js';
 
 const live = process.env.R2_EVENTS_LIVE === '1';
 const PDF = Buffer.from('%PDF-1.7\n% R2 event notification e2e test\n');
@@ -46,7 +46,7 @@ describe.skipIf(!live)('Object events: real R2 + Cloudflare Queue', () => {
 
   afterAll(async () => {
     for (const id of assetIds) {
-      await storage?.deletePrefix(ObjectKeys.originalsPrefix(id));
+      if (storage) await deleteOriginals(storage, id);
     }
     await moduleRef?.close();
   });
@@ -71,7 +71,7 @@ describe.skipIf(!live)('Object events: real R2 + Cloudflare Queue', () => {
       body: new Uint8Array(PDF),
     });
     expect(res.status).toBe(200);
-    const key = ObjectKeys.original(created.assetId).key;
+    const key = (await originalOf(prisma, created.assetId)).key;
 
     // Pull until our event arrives (R2 → queue usually takes seconds), handling everything
     // pulled the way the consumer does.

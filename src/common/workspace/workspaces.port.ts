@@ -19,6 +19,9 @@ export abstract class Workspaces {
   /** A fresh, empty directory for one job. */
   abstract open(label: string): Promise<Workspace>;
 
-  /** Removes workspaces whose process is gone. Returns how many. */
+  /**
+   * Removes workspaces whose process is gone, and this process's own that no job has open
+   * (older than an hour). Returns how many. At startup, and hourly (ADR 025).
+   */
   abstract sweep(): Promise<number>;
 }

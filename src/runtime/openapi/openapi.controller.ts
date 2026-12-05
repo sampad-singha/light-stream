@@ -25,7 +25,7 @@ export class OpenApiController {
     summary: 'This OpenAPI document (also committed as docs/openapi.json)',
   })
   @ApiOkResponse({ description: 'OpenAPI 3 document' })
-  @ApiErrorResponses(401)
+  @ApiErrorResponses(401, 403)
   get(): OpenAPIObject {
     return this.registry.get();
   }

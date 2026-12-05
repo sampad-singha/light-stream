@@ -12,17 +12,8 @@ import { ImageVariantsStep } from './steps/image-variants.step.js';
 import { MetadataStep } from './steps/metadata.step.js';
 import { PublishStep } from './steps/publish.step.js';
 import { ValidationStep } from './steps/validation.step.js';
+import { PipelineSettings } from './pipeline-settings.js';
 import { TranscodingStep } from './video/transcoding.step.js';
-
-/**
- * Pipelines that run in production today. Video joins in Task 10, once its assets can
- * become `ready` (playable HLS); until then its jobs wait in the video queue.
- */
-export const PRODUCTION_PIPELINES: readonly ProcessingPipeline[] = [
-  'document',
-  'image',
-  'file',
-];
 
 /**
  * The steps of each pipeline (plan Task 8, ADR 019):
@@ -32,7 +23,8 @@ export const PRODUCTION_PIPELINES: readonly ProcessingPipeline[] = [
  * | document | validation → metadata_extraction → publishing → finalizing |
  * | image | validation → metadata_extraction → image_variants → publishing → finalizing |
  * | file | validation → metadata_extraction → content_scan → publishing → finalizing |
- * | video | validation → metadata_extraction → transcoding, then child jobs (ADR 020) |
+ * | video | validation → metadata_extraction → transcoding, then child jobs, then finalize:
+ *   renditions_recorded → master_playlist → poster → thumbnails → finalizing (ADRs 020, 021) |
  */
 @Injectable()
 export class ProcessingPipelines {
@@ -45,6 +37,7 @@ export class ProcessingPipelines {
     private readonly publishing: PublishStep,
     private readonly finalizing: FinalizeStep,
     private readonly transcoding: TranscodingStep,
+    private readonly settings: PipelineSettings,
   ) {}
 
   steps(pipeline: ProcessingPipeline): readonly PipelineStep[] {
@@ -73,8 +66,9 @@ export class ProcessingPipelines {
           this.finalizing,
         ];
       case 'video':
-        // Then each rendition and the audio run as child jobs, and the finalize job carries on
-        // (RunVideoFinalize): packaging, thumbnails and `ready` come in Task 10.
+        // Then each rendition and the audio run as child jobs (encode + HLS), and the
+        // finalize job carries on (RunVideoFinalize): master playlist, poster, thumbnails,
+        // `ready`.
         return [this.validation, this.metadata, this.transcoding];
     }
   }
@@ -92,13 +86,16 @@ export class ProcessingPipelines {
   }
 
   /**
-   * The handlers production registers. Video isn't among them until Task 10, so the video
-   * queue isn't consumed and its jobs wait.
+   * The handlers of the switched-on pipelines (`PIPELINE_*_ENABLED`, ADR 021). A switched-off
+   * pipeline's jobs wait in their queue. Video is off by default: it is switched on in a test
+   * environment first, and in production only after Task 12's end-to-end playback check.
    */
   registry(): PipelineHandlerRegistry {
     const registry = new PipelineHandlerRegistry();
-    for (const pipeline of PRODUCTION_PIPELINES) {
-      registry.register(pipeline, this.handler(pipeline));
+    for (const pipeline of ['document', 'image', 'file', 'video'] as const) {
+      if (this.settings.enabled[pipeline]) {
+        registry.register(pipeline, this.handler(pipeline));
+      }
     }
     return registry;
   }

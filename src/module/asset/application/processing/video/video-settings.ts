@@ -18,6 +18,20 @@ export abstract class VideoSettings {
     jitter: number;
   };
   progressWriteIntervalMs: number;
+  poster: {
+    maxWidth: number;
+    quality: number;
+    blackLumaMax: number;
+    flatStdevMax: number;
+  };
+  thumbnails: {
+    enabled: boolean;
+    intervalSeconds: number;
+    width: number;
+    columns: number;
+    rows: number;
+    quality: number;
+  };
 }
 
 /** A child job's timeout for a source of this length (ADR 020). */

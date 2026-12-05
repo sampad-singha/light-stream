@@ -1,6 +1,6 @@
 /**
  * Background jobs (ADR 018). One queue per workload, so a video backlog never holds up
- * documents. Webhooks get their own queue and retry policy in Task 11.
+ * documents. Webhooks don't use a queue: the outbox table is their queue (ADR 022).
  */
 export const JOB_QUEUES = [
   'video',
@@ -44,6 +44,19 @@ export abstract class JobQueue {
 
   /** Enqueues a whole flow. Ids the queue still holds are left as they are. */
   abstract enqueueFlow(flow: JobFlow): Promise<void>;
+
+  /**
+   * Whether the queue holds the job in a state that will still run it: waiting, delayed,
+   * active, or waiting for its children. `false` for a finished job or one it doesn't hold
+   * (e.g. after a Redis flush). The reconciler decides with this (ADR 025).
+   */
+  abstract isLive(queue: JobQueueName, id: string): Promise<boolean>;
+
+  /**
+   * Enqueues the job even if the queue still holds a finished one with the same id (which
+   * `enqueue` would leave as is): the finished one is removed first. A live one is left alone.
+   */
+  abstract requeue(job: JobToEnqueue): Promise<void>;
 }
 
 /** A job as handed to a consumer. */

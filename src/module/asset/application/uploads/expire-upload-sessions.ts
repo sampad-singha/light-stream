@@ -23,7 +23,7 @@ import { UploadStorage } from './upload-storage.js';
  * host whose clock is slightly behind). Multipart uploads are never completed here: an
  * upload nobody called complete for is abandoned, and the user uploads again.
  *
- * TODO(Task 14): schedule this on the maintenance queue, behind the single-runner lock.
+ * Scheduled every 5 min by the maintenance scheduler, one runner at a time (ADR 025).
  */
 @Injectable()
 export class ExpireUploadSessions {

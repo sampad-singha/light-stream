@@ -51,15 +51,21 @@ export interface ServiceClaimsOptions {
   issuer?: string;
   audience?: string;
   subject?: string;
+  /** The `scope` claim, space-separated (ADR 022 §7); `null` leaves it out. */
+  scope?: string | null;
 }
 
-/** The claims Main signs (ADR 014): iss, aud, sub, iat and exp; lifetime 5 minutes by default. */
+/**
+ * The claims Main signs (ADRs 014, 022): iss, aud, sub, iat, exp and scope; lifetime
+ * 5 minutes and scope `streaming:internal` by default.
+ */
 export function serviceClaims({
   now = new Date(),
   lifetimeSeconds = 300,
   issuer = 'course-academy-main',
   audience = 'streaming-service',
   subject = 'main-app',
+  scope = 'streaming:internal',
 }: ServiceClaimsOptions = {}): Record<string, unknown> {
   const iat = Math.floor(now.getTime() / 1000);
   return {
@@ -68,5 +74,6 @@ export function serviceClaims({
     sub: subject,
     iat,
     exp: iat + lifetimeSeconds,
+    ...(scope === null ? {} : { scope }),
   };
 }

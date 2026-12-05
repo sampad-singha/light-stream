@@ -8,6 +8,8 @@ coverage
 .claude
 .agents
 .windsurf
+# The edge Worker deploys with wrangler, not in these images.
+edge
 
 # Secrets never enter an image: configuration comes from the environment at run time.
 .env

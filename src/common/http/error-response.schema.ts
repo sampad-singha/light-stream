@@ -19,6 +19,7 @@ export const errorResponseSchema = z
 const DESCRIPTIONS: Readonly<Record<number, string>> = {
   400: 'Invalid request (VALIDATION_FAILED, IDEMPOTENCY_KEY_REQUIRED, IDEMPOTENCY_KEY_INVALID)',
   401: 'Missing or invalid service token (SERVICE_TOKEN_INVALID, SERVICE_TOKEN_EXPIRED)',
+  403: 'INSUFFICIENT_SCOPE: the token lacks the scope this route needs (streaming:internal; streaming:admin for admin routes)',
   404: 'Not found',
   409: 'Conflict (IDEMPOTENCY_KEY_IN_USE comes with Retry-After)',
   422: 'IDEMPOTENCY_KEY_REUSED: the key was used for a different request',

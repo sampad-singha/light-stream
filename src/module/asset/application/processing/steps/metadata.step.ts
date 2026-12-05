@@ -14,7 +14,6 @@ import {
   ImageDimensionsTooLargeError,
   ResolutionTooHighError,
 } from '../../../domain/errors.js';
-import { ObjectKeys } from '../../../domain/object-keys.js';
 import { PipelineSettings } from '../pipeline-settings.js';
 import { VideoSettings } from '../video/video-settings.js';
 import {
@@ -53,13 +52,17 @@ export class MetadataStep implements PipelineStep {
     private readonly clock: Clock,
   ) {}
 
-  async run({ asset, run }: StepContext): Promise<StepCommit | void> {
-    if (asset.type === 'image') return this.image(asset);
-    if (asset.type === 'video') return this.video(asset, run.signal);
+  async run({ asset, session, run }: StepContext): Promise<StepCommit | void> {
+    if (asset.type === 'image') return this.image(asset, session.original);
+    if (asset.type === 'video') {
+      return this.video(asset, session.original, run.signal);
+    }
   }
 
-  private async image(asset: Asset): Promise<StepCommit> {
-    const original = ObjectKeys.original(asset.id);
+  private async image(
+    asset: Asset,
+    original: { bucket: 'originals'; key: string },
+  ): Promise<StepCommit> {
     const head = await this.storage.headObject(original);
     if (!head)
       throw new Error(
@@ -102,9 +105,13 @@ export class MetadataStep implements PipelineStep {
     return (fresh) => fresh.recordMetadata(facts, this.clock.now());
   }
 
-  private async video(asset: Asset, signal: AbortSignal): Promise<StepCommit> {
+  private async video(
+    asset: Asset,
+    original: { bucket: 'originals'; key: string },
+    signal: AbortSignal,
+  ): Promise<StepCommit> {
     const { url } = await this.storage.presignGet({
-      ...ObjectKeys.original(asset.id),
+      ...original,
       expiresInSeconds: PROBE_URL_TTL_SECONDS,
     });
     let probe;

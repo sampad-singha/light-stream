@@ -154,8 +154,9 @@ The **Streaming Service** is the backend that handles every uploaded file: recei
 Worker picks job from the queue for that type (video / document / image)
   → asset: processing
   → run pipeline steps; each completed step is checkpointed in the DB
-       validation → metadata_extraction → [video: transcoding (one child job per rendition)
-       → hls_packaging → thumbnail_generation] → finalizing
+       validation → metadata_extraction → [video: transcoding (one child job per rendition
+       and one for audio, each encoded then packaged as HLS) → master_playlist → poster
+       → thumbnails] → finalizing
   → outputs are written to storage under outputs/{assetId}/v{profileVersion}/...
   → asset: ready   (or failed with errorCode after the final retry)
   → outbox event → webhook to Main
@@ -167,20 +168,23 @@ Main marks the record ready. The instructor can now publish it.
 ```
 1. Student clicks play. Angular → Main.
 2. Main checks enrollment, preview status or instructor grant, and that the asset is ready (known from webhooks).
-3. Main signs a delivery token LOCALLY with the shared signing key (no call to Streaming)
-   and returns: https://<media-domain>/play/{assetId}/{token}/master.m3u8
+3. Main signs a `play` delivery token LOCALLY with the shared signing key (no call to Streaming),
+   valid for the video's duration + 1 h (1–6 h), and returns:
+   https://<media-domain>/play/{assetId}/v{profileVersion}/{token}/master.m3u8
 4. The player loads the master playlist. All playlist entries are RELATIVE, so every
    rendition playlist and segment request carries the same token in its path.
-5. The edge verifier checks the token (signature, expiry, assetId match), removes the token
-   from the cache key, serves from the edge cache, and reads from storage on a miss.
+5. The edge verifier checks the token (signature, expiry, scope, assetId and profile version
+   match) and the deny list, serves from the edge cache (keyed by the path WITHOUT the token),
+   and reads from the private bucket on a miss.
 6. If the token expires mid-session, the edge returns 403, the player asks Main for a new URL, and playback resumes.
 ```
 
-Streaming's API is **not** on the playback path. A fallback `playback-sessions` endpoint exists for special cases.
+Streaming's API is **not** on the playback path. Fallback `playback-sessions`, `view-sessions` and `download-sessions` endpoints sign the same tokens for special cases (ADR 023, docs/delivery.md).
 
-### 5.4 Document and material download
+### 5.4 Document and material download, image view
 
-Same as playback, with scope `download`: `https://<media-domain>/download/{assetId}/{token}/{filename}`. The edge sets `Content-Disposition`.
+- **Download** (documents, generic files, images), scope `download`, 1 h: `https://<media-domain>/download/{assetId}/{token}/{filename}`. Main appends the original file name (with the real type's extension); the edge uses it only for `Content-Disposition` (RFC 6266, UTF-8 `filename*`). It is not in the token, the cache key or the storage lookup.
+- **View** (an image, its variants, a video's poster), scope `view`, 24 h, inline: `https://<media-domain>/view/{assetId}/{token}/{file | images/{variant}.webp | v{n}/poster.jpg}`.
 
 ### 5.5 Replacing an asset
 
@@ -188,13 +192,17 @@ Same as playback, with scope `download`: `https://<media-domain>/download/{asset
 2. When the new asset is `ready`, Main switches its record to the new `assetId`, then detaches the old one.
 3. The old asset is deleted, either by Main's request or by garbage collection of unattached assets.
 
-### 5.6 Deletion
+### 5.6 References and deletion (ADR 024)
 
-1. Main checks that nothing references the asset, then calls delete.
-2. Streaming sets the asset to `deleting` and runs a background job that deletes every object under its prefixes in batches.
-3. Streaming sets `deleted`, sends the event, and returns `202`. Repeating the delete does nothing.
-
-Streaming refuses to delete an attached asset unless the request says `force`.
+- Main **attaches** each record that uses an asset (`POST /assets/{id}/attach` with `{ refType, refId }`) and **detaches** it when it stops. Both are idempotent per record; "attached" = at least one reference.
+- **Delete:** `DELETE /assets/{id}` answers `202` at once and the asset becomes `deleting` (any state but `deleting`/`deleted`, processing included). A background job then:
+  1. waits until the asset's running processing stops (each job sees `deleting` and kills its FFmpeg; at most 15 min),
+  2. adds it to the edge deny list,
+  3. deletes every object under its prefixes, in batches,
+  4. in one transaction removes its outputs, jobs and references, sets `deleted`, and writes `asset.deleted`.
+- Repeating the delete answers the same `202`. The asset row stays 90 days as a tombstone (`GET` says `deleted`), then is purged.
+- An attached asset needs `force=true` and the `streaming:admin` scope (otherwise `409 ASSET_ATTACHED` / `403`).
+- **Garbage collection:** unattached `ready`/`failed` assets are deleted 7 days after the later of their last status change and last detach; unattached `expired` ones at once. A dry-run mode logs instead of deleting; it is on for the first production week.
 
 ---
 
@@ -213,6 +221,8 @@ pending_upload ──(object confirmed)──► uploaded ──(job created)─
                                                                      ▼
                                                                  deleting ──► deleted
 ```
+
+Every status except `deleting` and `deleted` can also go to `deleting` (pending_upload, uploaded, queued, processing and expired included): running work is cancelled first. Nothing leaves `deleting` except `deleted`, and `deleted` is final (a tombstone).
 
 Rules:
 - Status changes go only through one domain method that rejects transitions not on the diagram.
@@ -234,10 +244,11 @@ These are the shapes to aim for. The OpenAPI spec generated in Task 4 is the off
 | Renew upload URL | A fresh presigned PUT for a single-PUT upload. |
 | Complete upload | Required once the browser finishes: verify against storage, then queue processing. Idempotent. |
 | Get asset / batch get | Technical status, metadata and available outputs. Used by Main's own reconciler. |
-| Attach / detach | Record whether an LMS record uses the asset. |
-| Delete | Coordinated deletion (`202`, idempotent). |
-| Retry | Admin: re-queue a failed asset. |
-| Playback / download session | Fallback token issue. Normally Main signs tokens itself. |
+| Attach / detach | Record that one of Main's records (`refType`, `refId`) uses the asset, or no longer does. Idempotent per record. |
+| Delete | Coordinated deletion (`202`, idempotent). An attached asset needs `force` and the admin scope. |
+| Retry | Admin: process a failed asset again, from the start. |
+| Playback / view / download session | Fallback token issue. Normally Main signs tokens itself. |
+| Block asset | Admin: refuse an asset at every edge within about a minute (deny list), whatever tokens are out. |
 | Webhook replay | Admin: re-send events by time range or by asset. |
 
 - **Auth:** a service-to-service credential (short-lived signed service token, or mTLS at the ingress). Never a user JWT.
@@ -246,15 +257,15 @@ These are the shapes to aim for. The OpenAPI spec generated in Task 4 is the off
 
 ### 7.2 Streaming → Main (webhooks)
 
-Event types: `asset.uploaded`, `asset.processing.started`, `asset.processing.progress` (coarse only), `asset.processing.completed`, `asset.processing.failed`, `asset.expired`, `asset.deleted`.
+Event types: `asset.uploaded`, `asset.processing.started`, `asset.processing.completed`, `asset.processing.failed`, `asset.expired`, `asset.deleted`. There is no progress event: Main polls `GET /assets/{id}` for a progress bar.
 
-Envelope fields: `eventId`, `eventType`, `schemaVersion`, `occurredAt`, `assetId`, `assetVersion`, and `data` (status, type, metadata such as duration and dimensions, which outputs exist, `errorCode` on failure).
+Envelope fields: `eventId`, `eventType`, `schemaVersion`, `occurredAt`, `assetId`, `assetVersion`, and `data`: `status` and `assetType`, plus `errorCode` and `errorMessage` on failure, and the ready facts (duration, dimensions, which outputs exist) on completion. Never a full asset snapshot, storage keys or URLs.
 
-Delivery guarantees:
+Delivery guarantees (ADR 022, docs/webhooks.md):
 - **At-least-once.** Main deduplicates by `eventId`.
-- **Ordered per asset.** Main also ignores any event whose `assetVersion` is not newer than what it has.
-- Signed with HMAC-SHA256 over `timestamp.rawBody`, with key-id and timestamp headers. Main rejects events older than about 5 minutes.
-- Retries use exponential backoff with jitter for about 24 hours. After that the event is marked dead and can be replayed.
+- **No strict ordering.** Events are sent in creation order, best effort; no asset's events wait for another's. Correctness comes from Main ignoring any event whose `assetVersion` is not newer than the one it stored. A dead event never blocks later ones.
+- Signed with HMAC-SHA256 over `timestamp.rawBody` (`X-Streaming-Signature: v1=…`), with `X-Streaming-Key-Id` and `X-Streaming-Timestamp` headers, re-signed on every attempt. Main rejects a timestamp more than 5 minutes off.
+- Any 2xx is delivered; 400, 410 and 422 make the event dead at once; everything else retries (10 s, 30 s, 1 min, 5 min, 15 min, 30 min, then hourly, with jitter) for 24 hours, honouring `Retry-After` on 429 and 503. Then the event is dead, alerted on, and can be replayed (`POST /internal/v1/admin/events/replay`, same `eventId`).
 
 ### 7.3 Storage → Streaming (object events)
 
@@ -265,11 +276,13 @@ Delivery guarantees:
 
 ### 7.4 Delivery token (spec owned by Streaming)
 
-- Claims: `assetId` (or path prefix), `scope` (`play` | `download`), `exp`, `kid`, and optionally `sub`.
-- HMAC-signed and placed in the URL **path**: `/{scope}/{assetId}/{token}/{path}`.
-- Lifetime comes from config (hours, not minutes). Renewal goes through Main.
-- Keys rotate by `kid`. Verifiers accept the current and previous key.
-- The spec must be simple enough to re-implement on any CDN edge.
+- Format: `v1.{base64url(JSON claims)}.{base64url(HMAC-SHA256 over "v1." + claimsPart)}`. Spec and shared test vectors: ADR 023 §1, `docs/delivery-token-vectors.json`.
+- Claims: `aid` (asset id), `scp` (`play` | `view` | `download`), `pv` (profile version, play only), `exp` (unix seconds), `kid`, optional `sid` (a random session id only Main can map to a user). **No user id.**
+- Placed in the URL **path**: `/play/{assetId}/v{pv}/{token}/{path}`, `/view/{assetId}/{token}/{path}`, `/download/{assetId}/{token}/{fileName}`. The token's `aid` (and `pv`) must match the path.
+- Lifetimes from config: play = duration + 1 h (1–6 h), view 24 h, download 1 h. The edge allows 60 s of skew and refuses tokens expiring more than 24 h ahead. Renewal goes through Main.
+- One delivery key set per environment, separate from other keys. Signers use one current `kid`; the edge accepts the current and previous key.
+- Revocation: short lifetimes plus a deny list by asset id at the edge (Workers KV), written by Streaming.
+- The spec is simple enough to re-implement on any CDN edge; the default verifier is a Cloudflare Worker (`edge/cloudflare-worker`).
 
 ---
 
@@ -278,7 +291,7 @@ Delivery guarantees:
 | Requirement | What it means here |
 |---|---|
 | **Asynchronous** | API calls only record and enqueue. All heavy work runs in workers. |
-| **Queue-based** | Storage events arrive through a queue. Processing runs on a job queue, with separate queues per workload (`video`, `document`, `image`, `webhooks`, `maintenance`). |
+| **Queue-based** | Storage events arrive through a queue. Processing runs on a job queue, with separate queues per workload (`video`, `document`, `image`, `maintenance`). Webhooks are sent from the outbox table by a polling dispatcher. |
 | **Automatic retry** | Queue messages, jobs and webhooks all retry with exponential backoff and jitter, and have a final-failure path. |
 | **Failsafe** | Idempotent handlers and steps. The DB is the source of truth. Transactional outbox. Recovery from stalled or dead workers. Job timeouts. Scheduled reconcilers. Processing can resume from checkpoints. |
 | **Platform-agnostic** | Every vendor sits behind a port. Moving R2 to S3, BullMQ to SQS, or Cloudflare to CloudFront must not touch domain or application code. |
@@ -332,19 +345,18 @@ When you make a new decision, add an ADR in `docs/adr/` and, if it is significan
 ## 11. Object key layout (owned by Streaming)
 
 ```
-originals/{assetId}/source                          ← private original
+originals/{assetType}/{assetId}/source              ← private original (by type: lifecycle rules per prefix)
 outputs/{assetId}/v{profileVersion}/master.m3u8     ← video
 outputs/{assetId}/v{profileVersion}/{rendition}/index.m3u8
 outputs/{assetId}/v{profileVersion}/{rendition}/seg_{n}.m4s (+ init.mp4)
-outputs/{assetId}/v{profileVersion}/{rendition}/video.mp4  ← encoded rendition (before packaging)
-outputs/{assetId}/v{profileVersion}/audio/audio.m4a  ← the shared audio track
+outputs/{assetId}/v{profileVersion}/audio/index.m3u8 | init.mp4 | seg_{n}.m4s  ← the shared audio track
 outputs/{assetId}/v{profileVersion}/poster.jpg
-outputs/{assetId}/v{profileVersion}/thumbs/...
-outputs/{assetId}/file/{safeFileName}               ← documents / files
+outputs/{assetId}/v{profileVersion}/thumbs/sheet_{000}.jpg | thumbnails.vtt  ← scrubbing strip
+outputs/{assetId}/file                              ← the delivered file of a document, generic file or image
 outputs/{assetId}/images/{variant}.{ext}            ← image variants
 ```
 
-Define the layout in one module. Main never sees or stores these keys.
+Define the layout in one module. Main never sees or stores these keys. Storage lifecycle rules (abort stale multipart uploads after 3 days; video originals to infrequent access after 30 days) are provider configuration (docs/storage-lifecycle.md). The edge maps delivery paths to them (`/play/{assetId}/v{pv}/{token}/{path}` → `outputs/{assetId}/v{pv}/{path}`, `/view/{assetId}/{token}/{path}` → `outputs/{assetId}/{path}`, `/download/…` → `outputs/{assetId}/file`), so the delivered file has one fixed key, never a name (ADR 023). Every URI inside a playlist or the thumbnail WebVTT is relative. Encoded MP4s are never stored: each rendition job packages its own output as HLS (ADR 021).
 
 ---
 
@@ -358,7 +370,10 @@ Define the layout in one module. Main never sees or stores these keys.
 | A worker dies mid-transcode | Only that rendition's job is re-queued once its lock expires; the other renditions keep their results (ADRs 018, 020) |
 | A worker runs short of disk | The video job waits in the queue without using an attempt; after 6 h it fails with `INSUFFICIENT_WORKER_DISK` and an alert |
 | A job hangs | Its timeout aborts the work (child processes are killed) and the attempt fails with `PROCESSING_TIMEOUT`; it is retried if attempts remain |
-| Redis is flushed | The reconciler re-enqueues `queued`/`processing` assets from the DB |
+| Redis is flushed | The maintenance timers don't depend on Redis. Within minutes the lost-work reconciler replaces every lost job with a new one that keeps its finished steps and renditions, and re-enqueues lost deletions; after 3 losses the asset fails with `PROCESSING_LOST` (ADR 025) |
+| Two workers run the same scheduled job | A PostgreSQL lease lets one run it; a crashed holder's lease expires and another takes over |
+| An upload landed but nobody confirmed it | Single PUT: the missed-upload job confirms it after 10 min. Multipart: never completed; it expires |
+| Objects outlive their asset (a crash, a failed deletion) | The orphan sweep deletes asset folders with no live asset once their newest object is 24 h old |
 | A job keeps failing | After the final retry the asset is `failed` with an `errorCode`, Main is notified, and an admin can retry |
 | Main is down for hours | Webhooks retry. Dead events can be replayed, and Main's own reconciler can batch-get statuses. |
 | A token expires mid-video | The edge returns 403, the player renews through Main, and playback continues |
@@ -366,6 +381,8 @@ Define the layout in one module. Main never sees or stores these keys.
 | A disguised file (e.g. an executable renamed to `.pdf`) | Validation reads the bytes and fails on the first attempt: `TYPE_NOT_ALLOWED` for a known type that isn't allowed, `UNSUPPORTED_FILE_TYPE` for unknown bytes (ADR 019) |
 | A file declared with the wrong type (a PNG uploaded as JPEG) | Passes if the real type is allowed; `detectedContentType` records it, and delivery uses it |
 | A worker's disk is too small for a big source | Disk-based admission stops that worker taking the job, so another worker or a later retry does it |
+| The finalize job crashes midway (e.g. after the poster, while writing thumbnails) | The retry resumes at the first unfinished step: no duplicate outputs, and the `ready` event is written once (ADR 021) |
+| A pipeline is switched off (e.g. video before its production rollout) | Uploads are still accepted; the jobs wait in the queue without using attempts and run once it is switched on (ADR 021) |
 
 ---
 
@@ -376,7 +393,7 @@ Define the layout in one module. Main never sees or stores these keys.
 - Retention of originals after processing (keep forever, or move to cold storage after N days).
 - Whether image variants and the thumbnail strip are needed at launch.
 - The garbage-collection window for unattached assets (default suggestion: 7 days).
-- Default delivery token lifetime (suggestion: video duration plus a buffer, capped at a few hours).
+- ~~Default delivery token lifetime~~ Decided in Task 12 (ADR 023): play = video duration + 1 h (1–6 h), view 24 h, download 1 h.
 
 ---
 

@@ -29,5 +29,19 @@ export function videoSettingsFromEnv(
       jitter: get('JOB_BACKOFF_JITTER'),
     },
     progressWriteIntervalMs: get('PROGRESS_WRITE_INTERVAL'),
+    poster: {
+      maxWidth: get('POSTER_MAX_WIDTH'),
+      quality: get('POSTER_QUALITY'),
+      blackLumaMax: get('POSTER_BLACK_LUMA_MAX'),
+      flatStdevMax: get('POSTER_FLAT_STDEV_MAX'),
+    },
+    thumbnails: {
+      enabled: get('THUMBNAILS_ENABLED'),
+      intervalSeconds: get('THUMBNAIL_INTERVAL') / 1000,
+      width: get('THUMBNAIL_WIDTH'),
+      columns: get('THUMBNAIL_COLUMNS'),
+      rows: get('THUMBNAIL_ROWS'),
+      quality: get('THUMBNAIL_QUALITY'),
+    },
   };
 }

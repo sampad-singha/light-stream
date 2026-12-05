@@ -122,17 +122,23 @@ export class ProcessingJobConsumer
     this.start();
   }
 
-  /** Starts consuming every queue whose pipelines all have handlers. Returns those queues. */
+  /** Starts consuming every queue with a switched-on pipeline. Returns those queues. */
   start(): JobQueueName[] {
     if (this.consumptions.length > 0) return [];
     const started: JobQueueName[] = [];
     for (const queue of PROCESSING_QUEUES) {
-      const missing = pipelinesOn(queue).filter((p) => !this.handlers.get(p));
-      if (missing.length > 0) {
+      const pipelines = pipelinesOn(queue);
+      const off = pipelines.filter((p) => !this.handlers.get(p));
+      if (off.length === pipelines.length) {
         this.logger.log(
-          `Not consuming the ${queue} queue: no handler for ${missing.join(', ')} yet, so its jobs wait`,
+          `Not consuming the ${queue} queue: ${off.join(', ')} switched off, so its jobs wait`,
         );
         continue;
+      }
+      if (off.length > 0) {
+        this.logger.log(
+          `Consuming the ${queue} queue; ${off.join(', ')} switched off, so those jobs wait`,
+        );
       }
       this.consumptions.push(this.workers.consume(queue, this.consumer));
       started.push(queue);

@@ -45,19 +45,41 @@ model Asset {
   /// The real type, from the bytes (Task 8); delivery uses it, never the declared type.
   detectedContentType String?     @map("detected_content_type")
   errorCode           String?     @map("error_code")
-  attached            Boolean     @default(false)
   profileVersion      Int?        @map("profile_version")
+  /// When the status last changed: readyAt / failedAt for GC, deletingSince for the delete job.
+  statusChangedAt     DateTime    @map("status_changed_at") @db.Timestamptz(3)
+  /// When the last reference was removed (detach); GC counts its age from the later of the two.
+  lastDetachedAt      DateTime?   @map("last_detached_at") @db.Timestamptz(3)
   createdAt           DateTime    @map("created_at") @db.Timestamptz(3)
   updatedAt           DateTime    @map("updated_at") @db.Timestamptz(3)
 
   uploadSession  UploadSession?
   processingJobs ProcessingJob[]
   outputs        AssetOutput[]
-  outboxEvents   OutboxEvent[]
+  references     AssetReference[]
 
-  // Reconcilers and GC look up assets by status and age.
+  // Reconcilers look up assets by status and age.
   @@index([status, updatedAt])
+  // GC: ready, failed and expired assets by the time their status changed.
+  @@index([status, statusChangedAt])
   @@map("assets")
+}
+
+// ── References (Main's records that use an asset, ADR 024) ───────────────────
+
+/// One of Main's records that uses the asset. "Attached" = at least one reference.
+model AssetReference {
+  assetId   String   @map("asset_id")
+  /// Main's record type, e.g. `section_video`.
+  refType   String   @map("ref_type")
+  /// Main's record id, as text.
+  refId     String   @map("ref_id")
+  createdAt DateTime @map("created_at") @db.Timestamptz(3)
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@id([assetId, refType, refId])
+  @@map("asset_references")
 }
 
 // ── Upload session ───────────────────────────────────────────────────────────
@@ -133,20 +155,22 @@ enum ProcessingJobStatus {
 }
 
 model ProcessingJob {
-  id          String              @id // job_…
-  assetId     String              @map("asset_id")
-  pipeline    ProcessingPipeline
-  status      ProcessingJobStatus
-  attempts    Int                 @default(0)
+  id            String              @id // job_…
+  assetId       String              @map("asset_id")
+  pipeline      ProcessingPipeline
+  status        ProcessingJobStatus
+  attempts      Int                 @default(0)
   /// Completed pipeline steps: [{ step, completedAt }]. A retry skips these.
-  checkpoints Json                @default("[]")
+  checkpoints   Json                @default("[]")
   /// 0–100, coarse.
-  progress    Int                 @default(0)
-  errorCode   String?             @map("error_code")
-  startedAt   DateTime?           @map("started_at") @db.Timestamptz(3)
-  finishedAt  DateTime?           @map("finished_at") @db.Timestamptz(3)
-  createdAt   DateTime            @map("created_at") @db.Timestamptz(3)
-  updatedAt   DateTime            @map("updated_at") @db.Timestamptz(3)
+  progress      Int                 @default(0)
+  errorCode     String?             @map("error_code")
+  /// How many lost jobs this one replaces (0 for the first; ADR 025). Past the limit: PROCESSING_LOST.
+  recoveryCount Int                 @default(0) @map("recovery_count")
+  startedAt     DateTime?           @map("started_at") @db.Timestamptz(3)
+  finishedAt    DateTime?           @map("finished_at") @db.Timestamptz(3)
+  createdAt     DateTime            @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime            @map("updated_at") @db.Timestamptz(3)
 
   asset Asset            @relation(fields: [assetId], references: [id], onDelete: Cascade)
   tasks ProcessingTask[]
@@ -202,7 +226,8 @@ enum AssetOutputKind {
   hls_master
   hls_rendition
   poster
-  thumbnail_strip
+  thumbnail_sheet
+  thumbnail_vtt
   audio
   document
   file
@@ -232,33 +257,46 @@ model AssetOutput {
 
 enum OutboxEventStatus {
   pending
-  published
+  sent
   dead
 
   @@map("outbox_event_status")
 }
 
 model OutboxEvent {
-  id            String            @id // evt_… (the webhook eventId)
-  eventType     String            @map("event_type")
-  schemaVersion Int               @map("schema_version")
-  assetId       String            @map("asset_id")
-  assetVersion  Int               @map("asset_version")
-  payload       Json
-  occurredAt    DateTime          @map("occurred_at") @db.Timestamptz(3)
-  status        OutboxEventStatus @default(pending)
-  attempts      Int               @default(0)
-  nextAttemptAt DateTime          @map("next_attempt_at") @db.Timestamptz(3)
-  publishedAt   DateTime?         @map("published_at") @db.Timestamptz(3)
-  lastError     String?           @map("last_error")
-  createdAt     DateTime          @map("created_at") @db.Timestamptz(3)
+  id                String            @id // evt_… (the webhook eventId)
+  eventType         String            @map("event_type")
+  schemaVersion     Int               @map("schema_version")
+  assetId           String            @map("asset_id")
+  assetVersion      Int               @map("asset_version")
+  /// The webhook's `data`, exactly as sent (ADR 022).
+  payload           Json
+  occurredAt        DateTime          @map("occurred_at") @db.Timestamptz(3)
+  /// The request that caused the change, when there was one; sent as X-Correlation-Id.
+  correlationId     String?           @map("correlation_id")
+  status            OutboxEventStatus @default(pending)
+  /// Attempts in the current delivery window (reset by a replay).
+  attempts          Int               @default(0)
+  nextAttemptAt     DateTime          @map("next_attempt_at") @db.Timestamptz(3)
+  /// Start of the current delivery window: creation, or the last replay. Dead after WEBHOOK_RETRY_WINDOW.
+  deliveryStartedAt DateTime          @map("delivery_started_at") @db.Timestamptz(3)
+  /// A dispatcher's claim: nobody else sends the event until it expires.
+  leasedUntil       DateTime?         @map("leased_until") @db.Timestamptz(3)
+  leaseOwner        String?           @map("lease_owner")
+  sentAt            DateTime?         @map("sent_at") @db.Timestamptz(3)
+  deadAt            DateTime?         @map("dead_at") @db.Timestamptz(3)
+  lastStatusCode    Int?              @map("last_status_code")
+  lastError         String?           @map("last_error")
+  createdAt         DateTime          @map("created_at") @db.Timestamptz(3)
 
-  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  // No foreign key to the asset: events outlive it (asset.deleted, the tombstone purge, ADR 024).
 
-  /// One event per asset version: ordering per asset is unambiguous.
+  /// One event per asset version; Main applies an event only when its version is newer.
   @@unique([assetId, assetVersion])
-  // Dispatcher (Task 11): due pending events.
+  // Dispatcher: due pending events.
   @@index([status, nextAttemptAt])
+  // Replay by time range.
+  @@index([occurredAt])
   @@map("outbox_events")
 }
 
@@ -297,4 +335,19 @@ model IdempotencyRecord {
   // Purge of expired rows.
   @@index([expiresAt])
   @@map("idempotency_records")
+}
+
+// ── Maintenance leases (one runner per scheduled job, ADR 025) ───────────────
+
+/// A scheduled maintenance job's lease: whoever holds it runs the job; it expires on its own.
+model MaintenanceLease {
+  name           String    @id
+  owner          String?
+  leasedUntil    DateTime? @map("leased_until") @db.Timestamptz(3)
+  lastStartedAt  DateTime? @map("last_started_at") @db.Timestamptz(3)
+  lastFinishedAt DateTime? @map("last_finished_at") @db.Timestamptz(3)
+  /// What the last run reported (counts, or the error).
+  lastResult     String?   @map("last_result")
+
+  @@map("maintenance_leases")
 }

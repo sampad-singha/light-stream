@@ -94,6 +94,14 @@ export class UploadSession {
   get objectKey(): string {
     return this.props.objectKey;
   }
+
+  /**
+   * Where the original was uploaded: read it from here, not from the asset id. Originals
+   * uploaded before Task 13 lie at `originals/{assetId}/source` (ADR 024).
+   */
+  get original(): { bucket: 'originals'; key: string } {
+    return { bucket: 'originals', key: this.props.objectKey };
+  }
   get expectedSizeBytes(): number {
     return this.props.expectedSizeBytes;
   }

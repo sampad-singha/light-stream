@@ -33,7 +33,7 @@ bitrate is a new version, so a re-encode never overwrites live files.
 
 Each rendition records its **measured average and peak bitrate** for the master playlist. The
 peak is the highest bits per second over any 6 s window (one HLS segment), counted from the
-encoded packets.
+encoded packets. *(Changed by ADR 021 §3: both are now measured on the real HLS segments.)*
 
 ## 2. Jobs: fan-out and fan-in
 
@@ -59,7 +59,8 @@ step plans the work and hands it to child jobs on the `video` queue:
   renditions' facts into the asset's metadata, progress 100); HLS packaging, thumbnails and
   `ready` in Task 10.
 - **Video is not registered in production yet.** It would end with assets that can never
-  become `ready`, so it joins once Task 10 makes them playable.
+  become `ready`, so it joins once Task 10 makes them playable. *(Task 10 replaced this
+  with the `PIPELINE_VIDEO_ENABLED` switch, off by default: ADR 021 §8.)*
 
 ## 3. Timeouts and the stall watchdog
 
@@ -75,6 +76,8 @@ step plans the work and hands it to child jobs on the `video` queue:
   `WORKER_TEMP_DIR`, and encodes from that local file. It never reads over a presigned URL.
 - **Each rendition is uploaded** to `outputs/{id}/v1/{rendition}/video.mp4` as soon as it is
   done; the audio goes to `outputs/{id}/v1/audio/audio.m4a`. Task 10 packages them.
+  *(Changed by ADR 021 §1: each job now packages its own rendition as HLS and uploads only
+  the segments and playlist; no MP4 is stored.)*
 - **The workspace is deleted in `finally`.**
 - **Startup sweep:** workspaces are named `{host}.{pid}.{job}`, and on startup the worker
   removes those whose process is no longer running on this host. `WORKER_TEMP_DIR` must not

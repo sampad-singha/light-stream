@@ -1,6 +1,5 @@
 import type { VideoEncoding } from '../../common/media/transcoder.port.js';
 import {
-  PacketTally,
   audioArgs,
   parseProbe,
   rate,
@@ -127,53 +126,6 @@ describe('audioArgs', () => {
     expect(valueAfter(args, '-b:a')).toBe('128k');
     expect(valueAfter(args, '-ac')).toBe('2');
     expect(valueAfter(args, '-ar')).toBe('48000');
-  });
-});
-
-describe('PacketTally', () => {
-  it('averages over the stream and finds the busiest window', () => {
-    const tally = new PacketTally(6);
-    // 12 s at 1 packet per second: 1000 bytes each, except a burst in the second window.
-    for (let t = 0; t < 12; t++) {
-      tally.add(`${t},1,${t >= 6 && t < 8 ? 4000 : 1000}`);
-    }
-
-    const result = tally.result();
-
-    expect(result.averageBitrate).toBe(
-      Math.round(((10 * 1000 + 2 * 4000) * 8) / 12),
-    );
-    expect(result.peakBitrate).toBe(
-      Math.round(((4 * 1000 + 2 * 4000) * 8) / 6),
-    );
-    expect(result.windowSeconds).toBe(6);
-  });
-
-  it('counts a last, partial window by its real length', () => {
-    const tally = new PacketTally(6);
-    for (let t = 0; t < 6; t++) tally.add(`${t},1,1000`);
-    tally.add('6,1,3000'); // 1 s into the second window
-
-    expect(tally.result().peakBitrate).toBe(24_000);
-  });
-
-  it('handles packets out of order (B-frames) and ignores junk lines', () => {
-    const tally = new PacketTally(6);
-    tally.add('0.0,0.5,1000');
-    tally.add('1.0,0.5,1000');
-    tally.add('0.5,0.5,1000');
-    tally.add('N/A,N/A,N/A');
-    tally.add('');
-
-    expect(tally.result().averageBitrate).toBe(Math.round((3000 * 8) / 1.5));
-  });
-
-  it('reports zero for an empty stream', () => {
-    expect(new PacketTally(6).result()).toEqual({
-      averageBitrate: 0,
-      peakBitrate: 0,
-      windowSeconds: 6,
-    });
   });
 });
 

@@ -2,13 +2,18 @@ import type { AssetWithOutputs } from '../../application/asset-queries.js';
 import type { AssetView } from './asset-http.schemas.js';
 
 /** Domain → response. Object keys never leave the service: only output kinds are exposed. */
-export function toAssetView({ asset, outputs }: AssetWithOutputs): AssetView {
+export function toAssetView({
+  asset,
+  outputs,
+  referenceCount,
+}: AssetWithOutputs): AssetView {
   return {
     assetId: asset.id,
     type: asset.type,
     status: asset.status,
     version: asset.version,
-    attached: asset.attached,
+    attached: referenceCount > 0,
+    referenceCount,
     errorCode: asset.errorCode,
     detectedContentType: asset.detectedContentType,
     profileVersion: asset.profileVersion,

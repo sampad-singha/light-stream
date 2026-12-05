@@ -2,7 +2,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { byteSize } from './byte-size.js';
-import { duration } from './duration.js';
+import { duration, durationList } from './duration.js';
 import { ENCODING_PROFILES } from './encoding-profiles.js';
 
 const port = z.coerce.number().int().min(1).max(65_535);
@@ -202,7 +202,14 @@ export const envShape = z.object({
    */
   INBOX_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
 
-  // Processing pipelines (ADR 019).
+  // Processing pipelines (ADR 019). Each can be switched off: its jobs then wait in their
+  // queue. Video stays off in production until playback is checked end to end (ADR 021).
+  PIPELINE_VIDEO_ENABLED: z.stringbool().default(false),
+  PIPELINE_DOCUMENT_ENABLED: z.stringbool().default(true),
+  PIPELINE_IMAGE_ENABLED: z.stringbool().default(true),
+  PIPELINE_FILE_ENABLED: z.stringbool().default(true),
+  /** How often a job of a switched-off pipeline looks again (no attempt used). */
+  PIPELINE_DISABLED_RECHECK: duration.default(10 * MINUTE),
   /** How much of the start of a file is read to detect its type. */
   VALIDATION_HEAD_SIZE: byteSize.default(64 * 1024),
   /** ZIP containers: the largest central directory read, and the most entries accepted. */
@@ -264,6 +271,21 @@ export const envShape = z.object({
   VIDEO_DISK_RETRY_DELAY: duration.default(2 * MINUTE),
   /** Waiting longer than this in total fails it with INSUFFICIENT_WORKER_DISK. */
   VIDEO_DISK_MAX_WAIT: duration.default(6 * HOUR),
+  // Posters and thumbnails (ADR 021).
+  /** Posters: at most this wide (the frame's own width when smaller), JPEG quality. */
+  POSTER_MAX_WIDTH: z.coerce.number().int().min(64).max(3840).default(1280),
+  POSTER_QUALITY: z.coerce.number().int().min(1).max(100).default(80),
+  /** A candidate frame darker than this mean brightness (0–255) is near-black. */
+  POSTER_BLACK_LUMA_MAX: z.coerce.number().min(0).max(255).default(20),
+  /** A candidate frame with less brightness spread than this is a flat colour. */
+  POSTER_FLAT_STDEV_MAX: z.coerce.number().min(0).max(128).default(5),
+  /** The thumbnail strip (sheets plus a WebVTT index), made from the lowest rendition. */
+  THUMBNAILS_ENABLED: z.stringbool().default(true),
+  THUMBNAIL_INTERVAL: duration.default(10 * SECOND),
+  THUMBNAIL_WIDTH: z.coerce.number().int().min(32).max(640).default(160),
+  THUMBNAIL_COLUMNS: z.coerce.number().int().min(1).max(20).default(10),
+  THUMBNAIL_ROWS: z.coerce.number().int().min(1).max(20).default(10),
+  THUMBNAIL_QUALITY: z.coerce.number().int().min(1).max(100).default(70),
   /** Progress goes to the database at most this often, and only when it changed. */
   PROGRESS_WRITE_INTERVAL: duration.default(10 * SECOND),
 
@@ -321,6 +343,163 @@ export const envShape = z.object({
    * their queue without using an attempt.
    */
   JOB_SHUTDOWN_GRACE: duration.default(20 * SECOND),
+
+  // Webhooks to Main (ADR 022): the worker's outbox dispatcher signs and sends each event.
+  /**
+   * Main's webhook endpoint: one per environment, for every event type. Unset: nothing is
+   * sent and events wait in the outbox. Production uses https.
+   */
+  WEBHOOK_URL: z.url({ protocol: /^https?$/ }).optional(),
+  /** Sent as `X-Streaming-Key-Id`; Main picks the secret by it (it accepts current + previous). */
+  WEBHOOK_SIGNING_KEY_ID: keyId.optional(),
+  /**
+   * The HMAC-SHA256 key: at least 32 random bytes, base64 (`openssl rand -base64 32`). The
+   * string's UTF-8 bytes are the key. From the environment or a secret manager; never in git.
+   */
+  WEBHOOK_SIGNING_SECRET: z
+    .string()
+    .min(
+      43,
+      'must be at least 32 random bytes in base64 (openssl rand -base64 32)',
+    )
+    .optional(),
+  /** On/off switch for the worker's dispatcher (it is also off without WEBHOOK_URL). */
+  WEBHOOK_DISPATCHER_ENABLED: z.stringbool().default(true),
+  /** Each request's limit, connection included. Redirects are never followed. */
+  WEBHOOK_REQUEST_TIMEOUT: duration.default(10 * SECOND),
+  /** Events one dispatcher claims at a time, and how many of them it sends at once. */
+  WEBHOOK_BATCH_SIZE: z.coerce.number().int().min(1).max(500).default(50),
+  WEBHOOK_CONCURRENCY: concurrency.default(10),
+  /**
+   * How long a claimed batch stays this dispatcher's. Another instance takes over the events
+   * when it expires (a crash). An event is only sent while a whole request still fits in it.
+   */
+  WEBHOOK_LEASE: duration.default(60 * SECOND),
+  /** Wait between polls after one that found work, and after empty polls (growing min → max). */
+  WEBHOOK_POLL_BUSY_INTERVAL: duration.default(1 * SECOND),
+  WEBHOOK_POLL_IDLE_MIN: duration.default(2 * SECOND),
+  WEBHOOK_POLL_IDLE_MAX: duration.default(5 * SECOND),
+  /** Delay before each retry; the last one repeats. Retry-After (429, 503) can only lengthen it. */
+  WEBHOOK_RETRY_SCHEDULE: durationList.default([
+    10 * SECOND,
+    30 * SECOND,
+    MINUTE,
+    5 * MINUTE,
+    15 * MINUTE,
+    30 * MINUTE,
+    HOUR,
+  ]),
+  /** Each delay varies by up to this fraction either way (0.2 = ±20 %). */
+  WEBHOOK_RETRY_JITTER: z.coerce.number().min(0).max(1).default(0.2),
+  /** An event not delivered this long after its creation (or replay) is dead. */
+  WEBHOOK_RETRY_WINDOW: duration.default(DAY),
+  /** Alert after this many 401/403/404 answers in a row: the endpoint or keys are likely wrong. */
+  WEBHOOK_MISCONFIGURED_ALERT_AFTER: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(1000)
+    .default(5),
+  /** The most events one admin replay call may reset. */
+  WEBHOOK_REPLAY_MAX_EVENTS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(100_000)
+    .default(10_000),
+  /** How long sent and dead events are kept (the purge job comes with Task 14). */
+  OUTBOX_SENT_RETENTION: duration.default(30 * DAY),
+  OUTBOX_DEAD_RETENTION: duration.default(90 * DAY),
+
+  // Delivery (ADR 023): tokens for the edge verifier, and the fallback session endpoints.
+  /**
+   * The delivery hostname (the edge Worker's custom domain), e.g. https://media.example.com.
+   * With the key id and secret below: all three or none. Unset, the session endpoints answer
+   * 503 (Main signs tokens itself).
+   */
+  DELIVERY_BASE_URL: z.url({ protocol: /^https?$/ }).optional(),
+  /** The current delivery signing key (the edge accepts current + previous). */
+  DELIVERY_SIGNING_KEY_ID: keyId.optional(),
+  /** At least 32 random bytes, base64. Separate from the webhook and service-token keys. */
+  DELIVERY_SIGNING_SECRET: z
+    .string()
+    .min(
+      43,
+      'must be at least 32 random bytes in base64 (openssl rand -base64 32)',
+    )
+    .optional(),
+  /** A play token lives the video's duration + extra, within min and max. */
+  DELIVERY_PLAY_TTL_EXTRA: duration.default(HOUR),
+  DELIVERY_PLAY_TTL_MIN: duration.default(HOUR),
+  DELIVERY_PLAY_TTL_MAX: duration.default(6 * HOUR),
+  DELIVERY_VIEW_TTL: duration.default(DAY),
+  DELIVERY_DOWNLOAD_TTL: duration.default(HOUR),
+  /** Where blocked assets are written for the edge: none, or Workers KV. */
+  EDGE_DENY_LIST: z.enum(['none', 'cloudflare-kv']).default('none'),
+  CLOUDFLARE_KV_NAMESPACE_ID: z.string().min(1).optional(),
+  /** Needs Workers KV Storage: Edit on that namespace's account. */
+  CLOUDFLARE_KV_API_TOKEN: z.string().min(1).optional(),
+  /** A block lasts this long: at least the longest token lifetime. */
+  EDGE_DENY_LIST_TTL: duration.default(DAY),
+
+  // References, deletion and garbage collection (ADR 024).
+  /** How often running processing checks whether its asset is being deleted. */
+  PROCESSING_CANCEL_CHECK_INTERVAL: duration.default(10 * SECOND),
+  /** Unattached ready/failed assets are collected this long after they settled. */
+  ASSET_GC_MIN_AGE: duration.default(7 * DAY),
+  /**
+   * Log GC candidates, delete nothing. On by default: keep it on for the first production
+   * week, read the logs, then set it to false.
+   */
+  ASSET_GC_DRY_RUN: z.stringbool().default(true),
+  ASSET_GC_MAX_PER_RUN: z.coerce.number().int().min(1).max(10_000).default(500),
+  /** The delete job waits this long for running processing work to stop, then goes on. */
+  ASSET_DELETE_WAIT_FOR_JOBS: duration.default(15 * MINUTE),
+  ASSET_DELETE_RECHECK: duration.default(15 * SECOND),
+  /** A deleted asset's row stays this long (GET says deleted), then is purged (Task 14). */
+  ASSET_TOMBSTONE_RETENTION: duration.default(90 * DAY),
+
+  // Maintenance and reconciliation (ADR 025): a timer per job in every worker; a lease in
+  // PostgreSQL lets one instance run each (the temp-disk sweep runs on every instance).
+  /** On/off switch for the worker's scheduler. */
+  MAINTENANCE_ENABLED: z.stringbool().default(true),
+  /** Each interval varies by up to this fraction either way. */
+  MAINTENANCE_JITTER: z.coerce.number().min(0).max(0.5).default(0.1),
+  /** A run's lease, renewed while it runs; a crashed runner's expires after this. */
+  MAINTENANCE_LEASE: duration.default(2 * MINUTE),
+  MAINTENANCE_EXPIRE_SESSIONS_INTERVAL: duration.default(5 * MINUTE),
+  MAINTENANCE_MISSED_UPLOADS_INTERVAL: duration.default(5 * MINUTE),
+  MAINTENANCE_LOST_WORK_INTERVAL: duration.default(5 * MINUTE),
+  MAINTENANCE_OUTBOX_CHECK_INTERVAL: duration.default(5 * MINUTE),
+  MAINTENANCE_GC_INTERVAL: duration.default(HOUR),
+  MAINTENANCE_TEMP_DISK_INTERVAL: duration.default(HOUR),
+  MAINTENANCE_ORPHANS_INTERVAL: duration.default(DAY),
+  MAINTENANCE_PURGES_INTERVAL: duration.default(DAY),
+  /** Lost work: queued with no live queue job, processing with no progress, deleting with no job. */
+  LOST_QUEUED_AFTER: duration.default(5 * MINUTE),
+  LOST_PROCESSING_AFTER: duration.default(15 * MINUTE),
+  LOST_VIDEO_PROCESSING_AFTER: duration.default(30 * MINUTE),
+  LOST_DELETING_AFTER: duration.default(15 * MINUTE),
+  /** Recoveries per asset before it fails with PROCESSING_LOST. */
+  LOST_MAX_RECOVERIES: z.coerce.number().int().min(0).max(20).default(3),
+  LOST_MAX_PER_RUN: z.coerce.number().int().min(1).max(10_000).default(200),
+  /** A single-PUT session is checked for a missed upload once it is this old. */
+  MISSED_UPLOAD_MIN_AGE: duration.default(10 * MINUTE),
+  MISSED_UPLOAD_MAX_PER_RUN: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(10_000)
+    .default(200),
+  /** An orphan folder is deleted once its newest object is this old. */
+  ORPHAN_GRACE: duration.default(DAY),
+  /** Report orphans, delete nothing. On by default, as GC's dry run. */
+  ORPHAN_DRY_RUN: z.stringbool().default(true),
+  ORPHAN_MAX_PER_RUN: z.coerce.number().int().min(1).max(100_000).default(500),
+  /** Due webhook events nobody claims for this long raise the stalled-delivery alert. */
+  OUTBOX_STALLED_AFTER: duration.default(5 * MINUTE),
+  /** Rows per DELETE in every purge. */
+  PURGE_BATCH_SIZE: z.coerce.number().int().min(1).max(100_000).default(5000),
 });
 
 /**
@@ -413,6 +592,128 @@ export const envSchema = envShape
         code: 'custom',
         path: ['VIDEO_PROFILE_VERSION'],
         message: `must be one of the defined profiles: ${Object.keys(ENCODING_PROFILES).join(', ')}`,
+      });
+    }
+  })
+  .superRefine((env, ctx) => {
+    const delivery = [
+      'DELIVERY_BASE_URL',
+      'DELIVERY_SIGNING_KEY_ID',
+      'DELIVERY_SIGNING_SECRET',
+    ] as const;
+    const set = delivery.filter((key) => env[key] !== undefined);
+    if (set.length > 0 && set.length < delivery.length) {
+      for (const key of delivery.filter((k) => env[k] === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `is required with ${set.join(', ')}`,
+        });
+      }
+    }
+    if (env.DELIVERY_PLAY_TTL_MIN > env.DELIVERY_PLAY_TTL_MAX) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DELIVERY_PLAY_TTL_MIN'],
+        message: 'must not be longer than DELIVERY_PLAY_TTL_MAX',
+      });
+    }
+    const lifetimes = {
+      DELIVERY_PLAY_TTL_MAX: env.DELIVERY_PLAY_TTL_MAX,
+      DELIVERY_VIEW_TTL: env.DELIVERY_VIEW_TTL,
+      DELIVERY_DOWNLOAD_TTL: env.DELIVERY_DOWNLOAD_TTL,
+    };
+    for (const [key, ms] of Object.entries(lifetimes)) {
+      if (ms > DAY) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: 'must be at most 24h: the edge refuses longer-lived tokens',
+        });
+      }
+    }
+    if (env.EDGE_DENY_LIST_TTL < Math.max(...Object.values(lifetimes))) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['EDGE_DENY_LIST_TTL'],
+        message:
+          'must be at least the longest token lifetime, or a blocked asset becomes playable again while tokens for it are still valid',
+      });
+    }
+    if (env.EDGE_DENY_LIST === 'cloudflare-kv') {
+      for (const key of [
+        'CLOUDFLARE_ACCOUNT_ID',
+        'CLOUDFLARE_KV_NAMESPACE_ID',
+        'CLOUDFLARE_KV_API_TOKEN',
+      ] as const) {
+        if (!env[key]) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key],
+            message: 'is required when EDGE_DENY_LIST=cloudflare-kv',
+          });
+        }
+      }
+    }
+  })
+  .superRefine((env, ctx) => {
+    if (env.WEBHOOK_URL !== undefined) {
+      for (const key of [
+        'WEBHOOK_SIGNING_KEY_ID',
+        'WEBHOOK_SIGNING_SECRET',
+      ] as const) {
+        if (env[key] === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key],
+            message: 'is required when WEBHOOK_URL is set',
+          });
+        }
+      }
+    }
+    if (env.WEBHOOK_LEASE < 2 * env.WEBHOOK_REQUEST_TIMEOUT) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['WEBHOOK_LEASE'],
+        message:
+          'must be at least twice WEBHOOK_REQUEST_TIMEOUT, so a claimed event can be sent before its lease ends',
+      });
+    }
+    if (env.MAINTENANCE_LEASE < 30 * SECOND) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MAINTENANCE_LEASE'],
+        message: 'must be at least 30s: a run renews it every third of it',
+      });
+    }
+    if (env.LOST_PROCESSING_AFTER <= env.PROGRESS_WRITE_INTERVAL) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['LOST_PROCESSING_AFTER'],
+        message:
+          'must be longer than PROGRESS_WRITE_INTERVAL, or running work looks lost',
+      });
+    }
+    if (env.ASSET_TOMBSTONE_RETENTION < env.OUTBOX_DEAD_RETENTION) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ASSET_TOMBSTONE_RETENTION'],
+        message:
+          'must be at least OUTBOX_DEAD_RETENTION, so an asset is never purged before its dead events',
+      });
+    }
+    if (env.WEBHOOK_POLL_IDLE_MIN > env.WEBHOOK_POLL_IDLE_MAX) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['WEBHOOK_POLL_IDLE_MIN'],
+        message: 'must not be longer than WEBHOOK_POLL_IDLE_MAX',
+      });
+    }
+    if (env.WEBHOOK_RETRY_WINDOW < env.WEBHOOK_RETRY_SCHEDULE[0]!) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['WEBHOOK_RETRY_WINDOW'],
+        message: 'must be longer than the first WEBHOOK_RETRY_SCHEDULE delay',
       });
     }
   })

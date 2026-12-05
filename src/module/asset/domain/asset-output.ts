@@ -2,7 +2,10 @@ export const ASSET_OUTPUT_KINDS = [
   'hls_master',
   'hls_rendition',
   'poster',
-  'thumbnail_strip',
+  /** A sheet of thumbnails for scrubbing (ADR 021). */
+  'thumbnail_sheet',
+  /** The WebVTT index into the sheets. */
+  'thumbnail_vtt',
   'audio',
   'document',
   /** A generic file (`file` assets), served unchanged. */

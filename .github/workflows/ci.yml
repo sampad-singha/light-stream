@@ -29,6 +29,8 @@ jobs:
       STORAGE_OUTPUTS_BUCKET: streaming-outputs
       TEST_STORAGE_ORIGINALS_BUCKET: streaming-test-originals
       TEST_STORAGE_OUTPUTS_BUCKET: streaming-test-outputs
+      # The HLS playback test plays in a branded browser (H.264 and AAC); the runner ships Chrome.
+      PLAYBACK_BROWSER_CHANNEL: chrome
     steps:
       - uses: actions/checkout@v4
 
@@ -56,6 +58,9 @@ jobs:
           docker rm "$id"
           ffprobe -version | head -n 1
 
+      - name: Check the browser for the HLS playback test
+        run: google-chrome --version
+
       - name: Start Postgres, Redis and MinIO, and create the dev buckets
         run: npm run infra:up
 
@@ -78,3 +83,29 @@ jobs:
       - name: Compose logs on failure
         if: failure()
         run: docker compose logs --no-color
+
+  # The delivery edge verifier (ADR 023): its own package, tested in workerd through
+  # Cloudflare's Vitest integration (Miniflare: local R2, KV and Cache API). It checks the same
+  # token vectors as Streaming (docs/delivery-token-vectors.json, verified by `npm test`).
+  edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: edge/cloudflare-worker
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: edge/cloudflare-worker/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      # Bundles exactly what `wrangler deploy` would upload, without deploying.
+      - run: npx wrangler deploy --dry-run --outdir dist

@@ -5,6 +5,7 @@ import { AssetModule } from './asset.module.js';
 import { PipelineHandlers } from './application/processing/pipeline-handlers.js';
 import { PipelineRunner } from './application/processing/pipeline-runner.js';
 import { PipelineSettings } from './application/processing/pipeline-settings.js';
+import { ProcessingCancellation } from './application/processing/processing-cancellation.js';
 import { ProcessingPipelines } from './application/processing/processing-pipelines.js';
 import {
   RecordProcessingFailure,
@@ -21,6 +22,9 @@ import { RecordRenditionsStep } from './application/processing/video/record-rend
 import { RecordTaskFailure } from './application/processing/video/record-task-outcome.js';
 import { RunVideoFinalize } from './application/processing/video/run-video-finalize.js';
 import { RunVideoTask } from './application/processing/video/run-video-task.js';
+import { MasterPlaylistStep } from './application/processing/video/master-playlist.step.js';
+import { PosterStep } from './application/processing/video/poster.step.js';
+import { ThumbnailsStep } from './application/processing/video/thumbnails.step.js';
 import { TranscodingStep } from './application/processing/video/transcoding.step.js';
 import { VideoSettings } from './application/processing/video/video-settings.js';
 import { pipelineSettingsFromEnv } from './infrastructure/pipeline-settings.from-env.js';
@@ -36,7 +40,8 @@ import {
  * media ports (`MediaModule`, `FfmpegModule`) and `Workspaces` (`WorkspaceModule`), all
  * global and worker only.
  *
- * Production registers the document, image and file pipelines; video waits for Task 10.
+ * Each pipeline runs only when its `PIPELINE_*_ENABLED` flag is on; video is off by default
+ * (ADR 021).
  */
 @Module({
   imports: [AssetModule],
@@ -61,7 +66,11 @@ import {
     FinalizeStep,
     TranscodingStep,
     RecordRenditionsStep,
+    MasterPlaylistStep,
+    PosterStep,
+    ThumbnailsStep,
     PipelineRunner,
+    ProcessingCancellation,
     ProcessingPipelines,
     {
       provide: PipelineHandlers,

@@ -34,6 +34,7 @@ import { uploadSettingsFromEnv } from './infrastructure/upload-settings.from-env
     ExpireUploadSessions,
   ],
   exports: [
+    UploadSettings,
     CreateUpload,
     UploadUrls,
     ConfirmUpload,

@@ -5,6 +5,7 @@
  *   npm run keys:generate -- --rotate      new keypair; the old current becomes previous
  *   npm run keys:generate -- --print-env   only print the env lines (CI → $GITHUB_ENV)
  *   npm run token:dev                      sign a token with the current dev key
+ *   npm run token:dev -- --admin           ... with scope streaming:admin too (admin routes)
  *
  * Private keys go to .keys/service-auth/ (git-ignored). In production Main generates and
  * keeps its own private key; Streaming is only ever given the public key.
@@ -114,6 +115,9 @@ function token(): void {
         issuer: env.SERVICE_AUTH_ISSUER,
         audience: env.SERVICE_AUTH_AUDIENCE,
         subject: env.SERVICE_AUTH_SUBJECT,
+        scope: flag('admin')
+          ? 'streaming:internal streaming:admin'
+          : 'streaming:internal',
       }),
     }),
   );
@@ -123,7 +127,7 @@ if (command === 'generate') generate();
 else if (command === 'token') token();
 else {
   console.error(
-    'Usage: service-auth-keys.ts generate [--kid <kid>] [--rotate] [--print-env] | token [--kid <kid>] [--ttl <seconds>]',
+    'Usage: service-auth-keys.ts generate [--kid <kid>] [--rotate] [--print-env] | token [--kid <kid>] [--ttl <seconds>] [--admin]',
   );
   process.exit(1);
 }

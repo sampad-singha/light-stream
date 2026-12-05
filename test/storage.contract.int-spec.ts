@@ -545,6 +545,31 @@ describe('StoragePort contract', () => {
       ]);
     });
 
+    it('lists the folders one level down, not the objects in them', async () => {
+      for (const name of [
+        'folders/a/1.txt',
+        'folders/a/deep/2.txt',
+        'folders/b/3.txt',
+        'folders/top.txt',
+      ]) {
+        await storage.putObject({
+          bucket: 'outputs',
+          key: key(name),
+          body: 'x',
+          contentType: 'text/plain',
+        });
+      }
+
+      const folders = [];
+      for await (const f of storage.listFolders({
+        bucket: 'outputs',
+        prefix: key('folders/'),
+      }))
+        folders.push(f);
+
+      expect(folders.sort()).toEqual([key('folders/a/'), key('folders/b/')]);
+    });
+
     it('deletes one object idempotently', async () => {
       const loc = { bucket: 'outputs' as const, key: key('objects/delete-me') };
       await storage.putObject({ ...loc, body: 'x', contentType: 'text/plain' });

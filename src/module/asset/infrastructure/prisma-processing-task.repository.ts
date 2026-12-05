@@ -28,6 +28,17 @@ export class PrismaProcessingTaskRepository extends ProcessingTaskRepository {
     return rows.map(toDomain);
   }
 
+  async listByJobs(
+    processingJobIds: readonly string[],
+  ): Promise<ProcessingTask[]> {
+    if (processingJobIds.length === 0) return [];
+    const rows = await this.prisma.db.processingTask.findMany({
+      where: { processingJobId: { in: [...processingJobIds] } },
+      orderBy: [{ createdAt: 'asc' }, { weight: 'desc' }, { id: 'asc' }],
+    });
+    return rows.map(toDomain);
+  }
+
   async addMany(tasks: readonly ProcessingTask[]): Promise<void> {
     if (tasks.length === 0) return;
     await this.prisma.db.processingTask.createMany({

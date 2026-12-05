@@ -1,21 +1,23 @@
 import { DomainError } from '../../../common/errors/domain-error.js';
 import type { BucketRole } from '../../../common/storage/storage.port.js';
+import { ASSET_TYPES, type AssetType } from './asset-status.js';
 import { ASSET_ID_PATTERN } from './ids.js';
 
 /**
  * The service's object key layout (README §11), defined only here. Main never sees these keys.
  *
- *   originals/{assetId}/source
+ *   originals/{assetType}/{assetId}/source            (the type first: lifecycle rules by prefix)
  *   outputs/{assetId}/v{profileVersion}/master.m3u8
  *   outputs/{assetId}/v{profileVersion}/{rendition}/index.m3u8 | init.mp4 | seg_{n}.m4s
- *   outputs/{assetId}/v{profileVersion}/{rendition}/video.mp4      (encoded rendition, Task 9)
- *   outputs/{assetId}/v{profileVersion}/audio/audio.m4a            (shared audio, Task 9)
+ *   outputs/{assetId}/v{profileVersion}/audio/index.m3u8 | init.mp4 | seg_{n}.m4s  (shared audio)
  *   outputs/{assetId}/v{profileVersion}/poster.jpg
  *   outputs/{assetId}/v{profileVersion}/thumbs/{name}
- *   outputs/{assetId}/file/{safeFileName}
+ *   outputs/{assetId}/file                      (the delivered file: document, file or image)
  *   outputs/{assetId}/images/{variant}.{ext}
  *
  * Every function validates its inputs, so no caller can build a key that escapes its prefix.
+ * The edge verifier maps delivery paths to these keys (ADR 023); the shared vectors in
+ * docs/delivery-token-vectors.json tie its mapping to these functions.
  */
 
 export class InvalidObjectKeyError extends DomainError {
@@ -42,6 +44,13 @@ function assetId(id: string): string {
   if (!ASSET_ID_PATTERN.test(id))
     throw new InvalidObjectKeyError(`Invalid asset id: ${id}`);
   return id;
+}
+
+function assetType(type: AssetType): AssetType {
+  if (!ASSET_TYPES.includes(type)) {
+    throw new InvalidObjectKeyError(`Invalid asset type: ${String(type)}`);
+  }
+  return type;
 }
 
 function profileVersion(version: number): number {
@@ -72,12 +81,18 @@ const renditionBase = (id: string, version: number, rendition: string) =>
   `${videoBase(id, version)}${name('rendition', rendition)}/`;
 
 export const ObjectKeys = {
-  /** The original upload, exactly as received. */
-  original: (id: string) => originals(`originals/${assetId(id)}/source`),
+  /**
+   * The original upload, exactly as received. Under its type, so storage lifecycle rules can
+   * treat video originals apart (ADR 024). The upload session records the key it was
+   * uploaded to; read the original from there (`UploadSession.objectKey`), since originals
+   * uploaded before Task 13 lie at `originals/{assetId}/source`.
+   */
+  original: (type: AssetType, id: string) =>
+    originals(`originals/${assetType(type)}/${assetId(id)}/source`),
 
-  originalsPrefix: (id: string): ObjectPrefixRef => ({
+  originalsPrefix: (type: AssetType, id: string): ObjectPrefixRef => ({
     bucket: 'originals',
-    prefix: `originals/${assetId(id)}/`,
+    prefix: `originals/${assetType(type)}/${assetId(id)}/`,
   }),
 
   outputsPrefix: (id: string): ObjectPrefixRef => ({
@@ -112,12 +127,6 @@ export const ObjectKeys = {
     return outputs(`${renditionBase(id, version, rendition)}seg_${index}.m4s`);
   },
 
-  /** One rendition as encoded, before packaging (Task 10 cuts it into HLS segments). */
-  renditionVideo: (id: string, version: number, rendition: string) =>
-    outputs(`${renditionBase(id, version, rendition)}video.mp4`),
-  /** The audio track every rendition shares, before packaging. */
-  audioTrack: (id: string, version: number) =>
-    outputs(`${videoBase(id, version)}audio/audio.m4a`),
   poster: (id: string, version: number) =>
     outputs(`${videoBase(id, version)}poster.jpg`),
 
@@ -126,39 +135,14 @@ export const ObjectKeys = {
       `${videoBase(id, version)}thumbs/${name('thumbnail file', fileName, THUMB_FILE)}`,
     ),
 
-  /** A document or plain file, served for download under a sanitised name. */
-  documentFile: (id: string, fileName: string) =>
-    outputs(`outputs/${assetId(id)}/file/${safeFileName(fileName)}`),
+  /**
+   * The delivered file of a document, generic file or image: one fixed key per asset, so the
+   * edge finds it from the asset id alone. The download name comes from the URL (ADR 023).
+   */
+  deliveredFile: (id: string) => outputs(`outputs/${assetId(id)}/file`),
 
   imageVariant: (id: string, variant: string, extension: string) =>
     outputs(
       `outputs/${assetId(id)}/images/${name('image variant', variant)}.${name('extension', extension, EXTENSION)}`,
     ),
 } as const;
-
-/**
- * A storage- and URL-safe version of a user-supplied file name: no path, only
- * `[A-Za-z0-9._-]`, at most 100 characters before a lowercase extension. Never empty.
- */
-export function safeFileName(fileName: string): string {
-  const base = fileName.split(/[\\/]/).pop() ?? '';
-  const ascii = base.normalize('NFKD').replace(/[̀-ͯ]/g, '');
-
-  const dot = ascii.lastIndexOf('.');
-  const rawStem = dot > 0 ? ascii.slice(0, dot) : ascii;
-  const rawExt = dot > 0 ? ascii.slice(dot + 1) : '';
-
-  const stem =
-    rawStem
-      .replace(/[^A-Za-z0-9._-]+/g, '_')
-      .replace(/_{2,}/g, '_')
-      .replace(/^[._-]+|[._-]+$/g, '')
-      .slice(0, 100)
-      .replace(/[._-]+$/g, '') || 'file';
-  const ext = rawExt
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 10);
-
-  return ext ? `${stem}.${ext}` : stem;
-}

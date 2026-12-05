@@ -471,3 +471,314 @@ describe('envSchema: video transcoding', () => {
     expect(parse({ [key]: value }).success).toBe(false);
   });
 });
+
+describe('envSchema: pipeline switches, poster and thumbnails', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+
+  it('switches video off and the others on by default; posters and thumbnails as ADR 021', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      PIPELINE_VIDEO_ENABLED: false,
+      PIPELINE_DOCUMENT_ENABLED: true,
+      PIPELINE_IMAGE_ENABLED: true,
+      PIPELINE_FILE_ENABLED: true,
+      PIPELINE_DISABLED_RECHECK: 10 * 60_000,
+      POSTER_MAX_WIDTH: 1280,
+      POSTER_QUALITY: 80,
+      POSTER_BLACK_LUMA_MAX: 20,
+      POSTER_FLAT_STDEV_MAX: 5,
+      THUMBNAILS_ENABLED: true,
+      THUMBNAIL_INTERVAL: 10_000,
+      THUMBNAIL_WIDTH: 160,
+      THUMBNAIL_COLUMNS: 10,
+      THUMBNAIL_ROWS: 10,
+      THUMBNAIL_QUALITY: 70,
+    });
+  });
+
+  it('reads the switches as booleans, and "false" as false', () => {
+    expect(
+      parse({
+        PIPELINE_VIDEO_ENABLED: 'true',
+        PIPELINE_IMAGE_ENABLED: 'false',
+        THUMBNAILS_ENABLED: '0',
+        THUMBNAIL_INTERVAL: '5s',
+      }).data,
+    ).toMatchObject({
+      PIPELINE_VIDEO_ENABLED: true,
+      PIPELINE_IMAGE_ENABLED: false,
+      THUMBNAILS_ENABLED: false,
+      THUMBNAIL_INTERVAL: 5_000,
+    });
+  });
+
+  it.each([
+    ['PIPELINE_VIDEO_ENABLED', 'maybe'],
+    ['PIPELINE_DISABLED_RECHECK', '600'],
+    ['POSTER_MAX_WIDTH', '32'],
+    ['POSTER_QUALITY', '101'],
+    ['POSTER_BLACK_LUMA_MAX', '-1'],
+    ['THUMBNAIL_WIDTH', '0'],
+    ['THUMBNAIL_COLUMNS', '21'],
+    ['THUMBNAIL_INTERVAL', 'often'],
+  ])('refuses %s=%s', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});
+
+describe('envSchema: webhooks and the outbox', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+  const webhook = {
+    WEBHOOK_URL: 'https://main.example.test/webhooks/streaming',
+    WEBHOOK_SIGNING_KEY_ID: 'wh-2026-12',
+    WEBHOOK_SIGNING_SECRET: 'q0dJ3m6Wb0r5o7pQyB8xg1Vf2uN4kL9sT3hR6cE1aZw=',
+  };
+  const issuePaths = (env: Record<string, string>) =>
+    parse(env).error?.issues.map((issue) => issue.path.join('.')) ?? [];
+
+  it('defaults to no endpoint and ADR 022’s delivery settings', () => {
+    const env = envSchema.parse(required);
+
+    expect(env.WEBHOOK_URL).toBeUndefined();
+    expect(env).toMatchObject({
+      WEBHOOK_DISPATCHER_ENABLED: true,
+      WEBHOOK_REQUEST_TIMEOUT: 10_000,
+      WEBHOOK_BATCH_SIZE: 50,
+      WEBHOOK_CONCURRENCY: 10,
+      WEBHOOK_LEASE: 60_000,
+      WEBHOOK_POLL_BUSY_INTERVAL: 1_000,
+      WEBHOOK_POLL_IDLE_MIN: 2_000,
+      WEBHOOK_POLL_IDLE_MAX: 5_000,
+      WEBHOOK_RETRY_SCHEDULE: [
+        10_000, 30_000, 60_000, 300_000, 900_000, 1_800_000, 3_600_000,
+      ],
+      WEBHOOK_RETRY_JITTER: 0.2,
+      WEBHOOK_RETRY_WINDOW: 24 * 3_600_000,
+      WEBHOOK_MISCONFIGURED_ALERT_AFTER: 5,
+      WEBHOOK_REPLAY_MAX_EVENTS: 10_000,
+      OUTBOX_SENT_RETENTION: 30 * 86_400_000,
+      OUTBOX_DEAD_RETENTION: 90 * 86_400_000,
+    });
+  });
+
+  it('accepts an endpoint with its key id and secret', () => {
+    expect(parse(webhook).data).toMatchObject(webhook);
+  });
+
+  it.each(['WEBHOOK_SIGNING_KEY_ID', 'WEBHOOK_SIGNING_SECRET'])(
+    'requires %s when WEBHOOK_URL is set',
+    (key) => {
+      const { [key as keyof typeof webhook]: _omitted, ...rest } = webhook;
+      expect(issuePaths(rest)).toEqual([key]);
+    },
+  );
+
+  it('parses the retry schedule as a list of durations', () => {
+    expect(
+      parse({ WEBHOOK_RETRY_SCHEDULE: '500ms, 1s,2m' }).data
+        ?.WEBHOOK_RETRY_SCHEDULE,
+    ).toEqual([500, 1_000, 120_000]);
+  });
+
+  it('refuses a lease shorter than two request timeouts', () => {
+    expect(
+      issuePaths({ WEBHOOK_REQUEST_TIMEOUT: '30s', WEBHOOK_LEASE: '59s' }),
+    ).toEqual(['WEBHOOK_LEASE']);
+  });
+
+  it('refuses an idle minimum above the maximum', () => {
+    expect(
+      issuePaths({ WEBHOOK_POLL_IDLE_MIN: '10s', WEBHOOK_POLL_IDLE_MAX: '5s' }),
+    ).toEqual(['WEBHOOK_POLL_IDLE_MIN']);
+  });
+
+  it.each([
+    ['WEBHOOK_URL', 'ftp://main.example.test/hook'],
+    ['WEBHOOK_URL', 'not a url'],
+    ['WEBHOOK_SIGNING_SECRET', 'too-short-secret'],
+    ['WEBHOOK_SIGNING_KEY_ID', 'has spaces'],
+    ['WEBHOOK_RETRY_SCHEDULE', ''],
+    ['WEBHOOK_RETRY_SCHEDULE', '10s,soon'],
+    ['WEBHOOK_RETRY_SCHEDULE', '10'],
+    ['WEBHOOK_RETRY_JITTER', '1.5'],
+    ['WEBHOOK_BATCH_SIZE', '0'],
+    ['WEBHOOK_CONCURRENCY', '65'],
+    ['WEBHOOK_REPLAY_MAX_EVENTS', '0'],
+    ['WEBHOOK_RETRY_WINDOW', '5s'],
+  ])('refuses %s=%j', (key, value) => {
+    expect(parse({ ...webhook, [key]: value }).success).toBe(false);
+  });
+});
+
+describe('envSchema: delivery and the edge deny list', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+  const issuePaths = (env: Record<string, string>) =>
+    parse(env).error?.issues.map((issue) => issue.path.join('.')) ?? [];
+  const delivery = {
+    DELIVERY_BASE_URL: 'https://media.example.test',
+    DELIVERY_SIGNING_KEY_ID: 'dk-2026-12',
+    DELIVERY_SIGNING_SECRET: 'q0dJ3m6Wb0r5o7pQyB8xg1Vf2uN4kL9sT3hR6cE1aZw=',
+  };
+
+  it('defaults to no delivery, no deny list and ADR 023’s lifetimes', () => {
+    const env = envSchema.parse(required);
+
+    expect(env.DELIVERY_BASE_URL).toBeUndefined();
+    expect(env).toMatchObject({
+      DELIVERY_PLAY_TTL_EXTRA: 3_600_000,
+      DELIVERY_PLAY_TTL_MIN: 3_600_000,
+      DELIVERY_PLAY_TTL_MAX: 6 * 3_600_000,
+      DELIVERY_VIEW_TTL: 24 * 3_600_000,
+      DELIVERY_DOWNLOAD_TTL: 3_600_000,
+      EDGE_DENY_LIST: 'none',
+      EDGE_DENY_LIST_TTL: 24 * 3_600_000,
+    });
+  });
+
+  it('accepts a base URL with its key id and secret', () => {
+    expect(parse(delivery).success).toBe(true);
+  });
+
+  it.each(Object.keys(delivery))(
+    'requires the others when only %s is missing',
+    (key) => {
+      const { [key as keyof typeof delivery]: _omitted, ...rest } = delivery;
+      expect(issuePaths(rest)).toEqual([key]);
+    },
+  );
+
+  it('refuses token lifetimes over 24 h (the edge would refuse the tokens)', () => {
+    expect(
+      issuePaths({ DELIVERY_VIEW_TTL: '25h', EDGE_DENY_LIST_TTL: '2d' }),
+    ).toEqual(['DELIVERY_VIEW_TTL']);
+  });
+
+  it('refuses a deny-list entry shorter than the longest token lifetime', () => {
+    expect(issuePaths({ EDGE_DENY_LIST_TTL: '6h' })).toEqual([
+      'EDGE_DENY_LIST_TTL',
+    ]);
+  });
+
+  it('refuses a play minimum above the maximum', () => {
+    expect(
+      issuePaths({ DELIVERY_PLAY_TTL_MIN: '7h', DELIVERY_PLAY_TTL_MAX: '6h' }),
+    ).toEqual(['DELIVERY_PLAY_TTL_MIN']);
+  });
+
+  it('requires the account, namespace and token for the Cloudflare KV deny list', () => {
+    expect(issuePaths({ EDGE_DENY_LIST: 'cloudflare-kv' }).sort()).toEqual(
+      [
+        'CLOUDFLARE_ACCOUNT_ID',
+        'CLOUDFLARE_KV_API_TOKEN',
+        'CLOUDFLARE_KV_NAMESPACE_ID',
+      ].sort(),
+    );
+    expect(
+      parse({
+        EDGE_DENY_LIST: 'cloudflare-kv',
+        CLOUDFLARE_ACCOUNT_ID: 'acct',
+        CLOUDFLARE_KV_NAMESPACE_ID: 'ns',
+        CLOUDFLARE_KV_API_TOKEN: 'token',
+      }).success,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['DELIVERY_BASE_URL', 'media.example.test'],
+    ['DELIVERY_SIGNING_SECRET', 'short'],
+    ['DELIVERY_SIGNING_KEY_ID', 'has space'],
+    ['EDGE_DENY_LIST', 'redis'],
+  ])('refuses %s=%j', (key, value) => {
+    expect(parse({ ...delivery, [key]: value }).success).toBe(false);
+  });
+});
+
+describe('envSchema: references, deletion and garbage collection', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+
+  it('defaults to a 7-day GC in dry run, 500 per run, and a 90-day tombstone', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      PROCESSING_CANCEL_CHECK_INTERVAL: 10_000,
+      ASSET_GC_MIN_AGE: 7 * 86_400_000,
+      ASSET_GC_DRY_RUN: true,
+      ASSET_GC_MAX_PER_RUN: 500,
+      ASSET_DELETE_WAIT_FOR_JOBS: 15 * 60_000,
+      ASSET_DELETE_RECHECK: 15_000,
+      ASSET_TOMBSTONE_RETENTION: 90 * 86_400_000,
+    });
+  });
+
+  it('switches the dry run off with "false"', () => {
+    expect(parse({ ASSET_GC_DRY_RUN: 'false' }).data?.ASSET_GC_DRY_RUN).toBe(
+      false,
+    );
+  });
+
+  it('refuses a tombstone kept shorter than dead events', () => {
+    expect(
+      parse({ ASSET_TOMBSTONE_RETENTION: '30d' }).error?.issues.map((i) =>
+        i.path.join('.'),
+      ),
+    ).toEqual(['ASSET_TOMBSTONE_RETENTION']);
+    expect(
+      parse({ ASSET_TOMBSTONE_RETENTION: '30d', OUTBOX_DEAD_RETENTION: '30d' })
+        .success,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['ASSET_GC_MAX_PER_RUN', '0'],
+    ['ASSET_GC_MIN_AGE', '7'],
+    ['ASSET_GC_DRY_RUN', 'perhaps'],
+    ['PROCESSING_CANCEL_CHECK_INTERVAL', 'often'],
+  ])('refuses %s=%j', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});
+
+describe('envSchema: maintenance and reconciliation', () => {
+  const parse = (env: Record<string, string>) =>
+    envSchema.safeParse({ ...required, ...env });
+
+  it('defaults to ADR 025’s schedule and thresholds', () => {
+    expect(envSchema.parse(required)).toMatchObject({
+      MAINTENANCE_ENABLED: true,
+      MAINTENANCE_JITTER: 0.1,
+      MAINTENANCE_LEASE: 120_000,
+      MAINTENANCE_EXPIRE_SESSIONS_INTERVAL: 300_000,
+      MAINTENANCE_MISSED_UPLOADS_INTERVAL: 300_000,
+      MAINTENANCE_LOST_WORK_INTERVAL: 300_000,
+      MAINTENANCE_OUTBOX_CHECK_INTERVAL: 300_000,
+      MAINTENANCE_GC_INTERVAL: 3_600_000,
+      MAINTENANCE_TEMP_DISK_INTERVAL: 3_600_000,
+      MAINTENANCE_ORPHANS_INTERVAL: 86_400_000,
+      MAINTENANCE_PURGES_INTERVAL: 86_400_000,
+      LOST_QUEUED_AFTER: 300_000,
+      LOST_PROCESSING_AFTER: 900_000,
+      LOST_VIDEO_PROCESSING_AFTER: 1_800_000,
+      LOST_DELETING_AFTER: 900_000,
+      LOST_MAX_RECOVERIES: 3,
+      MISSED_UPLOAD_MIN_AGE: 600_000,
+      MISSED_UPLOAD_MAX_PER_RUN: 200,
+      ORPHAN_GRACE: 86_400_000,
+      ORPHAN_DRY_RUN: true,
+      ORPHAN_MAX_PER_RUN: 500,
+      OUTBOX_STALLED_AFTER: 300_000,
+      PURGE_BATCH_SIZE: 5000,
+    });
+  });
+
+  it.each([
+    ['MAINTENANCE_LEASE', '10s'],
+    ['MAINTENANCE_JITTER', '0.6'],
+    ['LOST_PROCESSING_AFTER', '5s'],
+    ['LOST_MAX_RECOVERIES', '-1'],
+    ['PURGE_BATCH_SIZE', '0'],
+    ['ORPHAN_DRY_RUN', 'maybe'],
+  ])('refuses %s=%j', (key, value) => {
+    expect(parse({ [key]: value }).success).toBe(false);
+  });
+});

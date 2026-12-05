@@ -16,7 +16,7 @@ export abstract class InboxRetention {
  * startup), so no message can be redelivered after its inbox row is gone. Safe to run at
  * any time, on any number of instances.
  *
- * TODO(Task 14): schedule it on the `maintenance` queue behind the single-runner lock.
+ * Scheduled daily by the maintenance scheduler, one runner at a time (ADR 025).
  */
 @Injectable()
 export class PurgeExpiredInboxMessages {

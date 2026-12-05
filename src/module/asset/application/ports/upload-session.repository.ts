@@ -28,6 +28,15 @@ export abstract class UploadSessionRepository {
    * Inserts a new session. Throws `DuplicateUploadRequestError` when the caller's
    * Idempotency-Key is taken; the surrounding transaction is then unusable.
    */
+  /**
+   * Open single-PUT sessions created in [`createdAfter`, `createdBefore`), oldest first: the
+   * missed-upload reconciler's candidates (ADR 025).
+   */
+  abstract listOpenSingleCreatedBetween(input: {
+    createdAfter: Date;
+    createdBefore: Date;
+    limit: number;
+  }): Promise<UploadSession[]>;
   abstract create(session: UploadSession): Promise<void>;
   /**
    * Records storage's multipart upload id, only if none is recorded yet and the session is

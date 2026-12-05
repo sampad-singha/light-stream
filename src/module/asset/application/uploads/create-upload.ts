@@ -107,7 +107,7 @@ export class CreateUpload {
     const session = UploadSession.open({
       id: this.ids.generate('upl'),
       assetId: asset.id,
-      objectKey: ObjectKeys.original(asset.id).key,
+      objectKey: ObjectKeys.original(asset.type, asset.id).key,
       plan: planUpload(request.sizeBytes, this.settings),
       expectedSizeBytes: request.sizeBytes,
       expectedContentType: request.contentType,

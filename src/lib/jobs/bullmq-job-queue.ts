@@ -14,6 +14,15 @@ export const RETRY_BACKOFF = 'jittered-exponential';
 /** Key of a job's own timeout in its BullMQ data; never part of the payload consumers see. */
 export const TIMEOUT_KEY = '_timeoutMs';
 
+/** BullMQ states in which a job will still run. */
+const LIVE_STATES = new Set([
+  'waiting',
+  'delayed',
+  'active',
+  'prioritized',
+  'waiting-children',
+]);
+
 /** The `JobQueue` port on BullMQ (ADR 018). One BullMQ queue per workload queue. */
 @Injectable()
 export class BullMqJobQueue extends JobQueue implements OnModuleDestroy {
@@ -53,6 +62,29 @@ export class BullMqJobQueue extends JobQueue implements OnModuleDestroy {
         })),
       }),
     );
+  }
+
+  async isLive(queue: JobQueueName, id: string): Promise<boolean> {
+    let state = '';
+    await this.withinTimeout(
+      id,
+      this.queue(queue)
+        .getJobState(id)
+        .then((s) => {
+          state = s;
+        }),
+    );
+    return LIVE_STATES.has(state);
+  }
+
+  async requeue(job: JobToEnqueue): Promise<void> {
+    const existing = await this.queue(job.queue).getJob(job.id);
+    if (existing) {
+      const state = await existing.getState();
+      if (LIVE_STATES.has(state)) return;
+      await existing.remove();
+    }
+    await this.enqueue(job);
   }
 
   /** Attempts and backoff are fixed per job when it is added. */

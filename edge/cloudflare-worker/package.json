@@ -1,0 +1,21 @@
+{
+  "name": "streaming-edge-verifier",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Delivery-token verifier at the CDN edge (Cloudflare Worker), ADR 023",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "deploy:staging": "wrangler deploy --env staging",
+    "deploy:production": "wrangler deploy --env production"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.3",
+    "@cloudflare/workers-types": "5.20261203.1",
+    "typescript": "6.0.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.171.0"
+  }
+}

@@ -84,7 +84,11 @@ describe('ServiceTokenProvider', () => {
     const result = await authenticate(bearer(validToken()));
 
     expect(result).toEqual({
-      user: { subject: 'main-app', keyId: 'k-current' },
+      user: {
+        subject: 'main-app',
+        keyId: 'k-current',
+        scopes: ['streaming:internal'],
+      },
       session: {
         keyId: 'k-current',
         issuedAt: NOW,
@@ -103,6 +107,24 @@ describe('ServiceTokenProvider', () => {
       user: { keyId: 'k-previous' },
     });
   });
+
+  it.each([
+    [
+      'streaming:internal streaming:admin',
+      ['streaming:internal', 'streaming:admin'],
+    ],
+    ['  streaming:admin  ', ['streaming:admin']],
+    [null, []],
+  ])(
+    'reads the scope claim %j into the principal (checked later, per route)',
+    async (scope, scopes) => {
+      const token = validToken({ claims: serviceClaims({ now: NOW, scope }) });
+
+      await expect(authenticate(bearer(token))).resolves.toMatchObject({
+        user: { scopes },
+      });
+    },
+  );
 
   it('leaves a request without credentials to the next provider (null)', async () => {
     await expect(authenticate(undefined)).resolves.toBeNull();

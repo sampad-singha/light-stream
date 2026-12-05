@@ -3,11 +3,13 @@ import {
   STATUS_EVENT_TYPES,
   type AssetStatus,
   type AssetType,
+  type PublishedEventType,
 } from './asset-status.js';
 import {
   InvalidStateTransitionError,
   MissingErrorCodeError,
 } from './errors.js';
+import { failureMessage } from './failure-messages.js';
 
 export type AssetMetadata = Readonly<Record<string, unknown>>;
 
@@ -23,15 +25,21 @@ export interface AssetProps {
    */
   detectedContentType: string | null;
   errorCode: string | null;
-  attached: boolean;
   profileVersion: number | null;
+  /** When the status last changed: readyAt / failedAt for GC, deletingSince for deletion. */
+  statusChangedAt: Date;
+  /** When the last reference was removed (detach). Written by the references, not here. */
+  lastDetachedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
-/** Recorded on every status change; the repository writes it to the outbox in the same transaction. */
+/**
+ * Recorded on every status change Main hears about (not `queued` or `deleting`); the
+ * repository writes it to the outbox in the same transaction.
+ */
 export interface AssetStatusChanged {
-  eventType: string;
+  eventType: PublishedEventType;
   assetId: string;
   assetType: AssetType;
   /** The asset version this change produced. */
@@ -39,6 +47,8 @@ export interface AssetStatusChanged {
   from: AssetStatus;
   to: AssetStatus;
   errorCode: string | null;
+  /** Facts the event carries (the `ready` event's renditions, ADR 021). Never keys or URLs. */
+  data?: Readonly<Record<string, unknown>>;
   occurredAt: Date;
 }
 
@@ -46,6 +56,8 @@ export interface TransitionOptions {
   at: Date;
   /** Required when moving to `failed`. */
   errorCode?: string;
+  /** Facts for the change's event (ADR 021). */
+  data?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -74,8 +86,9 @@ export class Asset {
         metadata: {},
         detectedContentType: null,
         errorCode: null,
-        attached: false,
         profileVersion: null,
+        statusChangedAt: input.at,
+        lastDetachedAt: null,
         createdAt: input.at,
         updatedAt: input.at,
       },
@@ -109,8 +122,11 @@ export class Asset {
   get detectedContentType(): string | null {
     return this.props.detectedContentType;
   }
-  get attached(): boolean {
-    return this.props.attached;
+  get statusChangedAt(): Date {
+    return this.props.statusChangedAt;
+  }
+  get lastDetachedAt(): Date | null {
+    return this.props.lastDetachedAt;
   }
   get profileVersion(): number | null {
     return this.props.profileVersion;
@@ -154,16 +170,20 @@ export class Asset {
       status: to,
       version: this.props.version + 1,
       errorCode,
+      statusChangedAt: options.at,
       updatedAt: options.at,
     };
+    const eventType = STATUS_EVENT_TYPES[to];
+    if (!eventType) return;
     this.pending.push({
-      eventType: STATUS_EVENT_TYPES[to],
+      eventType,
       assetId: this.id,
       assetType: this.type,
       assetVersion: this.props.version,
       from,
       to,
       errorCode,
+      ...(options.data ? { data: options.data } : {}),
       occurredAt: options.at,
     });
   }
@@ -211,4 +231,25 @@ export class Asset {
     this.storedVersion = this.props.version;
     this.pending = [];
   }
+}
+
+/**
+ * The webhook's `data` for a status change (ADR 022): the status and asset type, plus
+ * `errorCode` and `errorMessage` on failure and the ready facts (ADR 021) on completion.
+ * Never storage keys or URLs. Stored in the outbox as it is sent, so a replay sends the same.
+ */
+export function eventData(
+  event: AssetStatusChanged,
+): Readonly<Record<string, unknown>> {
+  return {
+    status: event.to,
+    assetType: event.assetType,
+    ...(event.to === 'failed' && event.errorCode
+      ? {
+          errorCode: event.errorCode,
+          errorMessage: failureMessage(event.errorCode),
+        }
+      : {}),
+    ...(event.to === 'ready' ? event.data : {}),
+  };
 }

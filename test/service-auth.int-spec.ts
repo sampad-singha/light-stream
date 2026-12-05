@@ -1,6 +1,7 @@
 /**
- * Service-to-service auth over real HTTP (ADR 014). The target is the OpenAPI route: it is
- * authenticated like every internal route and needs no database rows.
+ * Service-to-service auth over real HTTP (ADRs 014, 022). The target is the OpenAPI route: it
+ * is authenticated like every internal route and needs no database rows. Scopes: every route
+ * needs `streaming:internal`, admin routes `streaming:admin`.
  */
 import { generateKeyPairSync } from 'node:crypto';
 import type { INestApplication } from '@nestjs/common';
@@ -168,5 +169,76 @@ describe('service authentication', () => {
       .post('/internal/v1/uploads')
       .send({})
       .expect(401);
+  });
+
+  describe('scopes', () => {
+    const REPLAY = '/internal/v1/admin/events/replay';
+    const RETRY = '/internal/v1/assets/ast_01JDQ8Z5K3M4N5P6Q7R8S9T0VW/retry';
+    const INTERNAL = 'streaming:internal';
+    const ADMIN = 'streaming:admin';
+    const replay = (scope: string | null) =>
+      request(app.getHttpServer())
+        .post(REPLAY)
+        .set('Authorization', bearer(serviceToken({ scope })))
+        .send({ assetId: 'ast_01JDQ8Z5K3M4N5P6Q7R8S9T0VW', dryRun: true });
+
+    async function expect403(
+      res: request.Response,
+      requiredScopes: string[],
+    ): Promise<void> {
+      expect(res.status).toBe(403);
+      expect(res.headers['www-authenticate']).toBe(
+        `Bearer realm="streaming-internal", error="insufficient_scope", scope="${requiredScopes.join(' ')}"`,
+      );
+      expect(res.body).toEqual({
+        errorCode: 'INSUFFICIENT_SCOPE',
+        message: expect.any(String),
+        correlationId: res.headers['x-correlation-id'],
+        details: { requiredScopes },
+      });
+    }
+
+    it.each([
+      ['no scope claim', null],
+      ['an unrelated scope', 'billing:read'],
+      ['only the admin scope', ADMIN],
+    ])('refuses an internal route to a token with %s', async (_case, scope) => {
+      await expect403(await call(bearer(serviceToken({ scope }))), [INTERNAL]);
+    });
+
+    it('refuses /admin routes to a token without streaming:admin', async () => {
+      await expect403(await replay(INTERNAL), [ADMIN]);
+    });
+
+    it('lets a token with streaming:admin call /admin routes', async () => {
+      await replay(ADMIN).expect(200, {
+        matched: 0,
+        replayed: 0,
+        dryRun: true,
+      });
+      await replay(`${INTERNAL} ${ADMIN}`).expect(200);
+    });
+
+    it('refuses the admin retry route without streaming:admin', async () => {
+      await expect403(
+        await request(app.getHttpServer())
+          .post(RETRY)
+          .set('Authorization', bearer()),
+        [ADMIN],
+      );
+      // With the scope it reaches the handler (no such asset here).
+      await request(app.getHttpServer())
+        .post(RETRY)
+        .set('Authorization', bearer(serviceToken({ scope: ADMIN })))
+        .expect(404);
+    });
+
+    it('authenticates before checking scopes: no token is 401, not 403', async () => {
+      await request(app.getHttpServer()).post(REPLAY).send({}).expect(401);
+    });
+
+    it('keeps the health probes public whatever the scope', async () => {
+      await request(app.getHttpServer()).get('/health/live').expect(200);
+    });
   });
 });

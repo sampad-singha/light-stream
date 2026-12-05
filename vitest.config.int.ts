@@ -31,6 +31,13 @@ export default defineConfig({
       // Workers only process jobs in tests that start them (consumer.start()), so other suites
       // see their assets stay `queued`.
       JOB_CONSUMERS_ENABLED: 'false',
+      // Likewise the webhook dispatcher: only the tests that start one send anything, and
+      // only to their own fake Main, never to a WEBHOOK_URL from .env.
+      WEBHOOK_DISPATCHER_ENABLED: 'false',
+      // Never block assets in a real KV namespace from .env: tests inject their own deny list.
+      EDGE_DENY_LIST: 'none',
+      // The maintenance scheduler's timers stay off: tests run the jobs directly (runOnce).
+      MAINTENANCE_ENABLED: 'false',
       // Its own scratch directory, so tests can check that jobs leave nothing behind.
       WORKER_TEMP_DIR: join(tmpdir(), 'light-stream-test-work'),
       STORAGE_ORIGINALS_BUCKET: buckets.originals,

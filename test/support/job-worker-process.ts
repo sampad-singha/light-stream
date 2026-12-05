@@ -5,8 +5,9 @@
  * - `hang`: every pipeline's handler prints `RUNNING <jobId>` and never finishes;
  * - `hang-on-publish`: the real pipelines run, but storage copies (the publishing step)
  *   print `PUBLISHING <key>` and never finish;
- * - `hang-on-rendition`: the real pipelines run, video included, but encoding the rendition
- *   named in `WORKER_HANG_RENDITION` prints `HANG <name>` and never finishes.
+ * - `hang-on-rendition`: the real pipelines run (the spawner switches video on with
+ *   PIPELINE_VIDEO_ENABLED), but encoding the rendition named in `WORKER_HANG_RENDITION`
+ *   prints `HANG <name>` and never finishes.
  * Prints READY once consuming.
  */
 import { Test } from '@nestjs/testing';
@@ -16,7 +17,6 @@ import {
   PipelineHandlerRegistry,
   PipelineHandlers,
 } from '../../src/module/asset/application/processing/pipeline-handlers.js';
-import { ProcessingPipelines } from '../../src/module/asset/application/processing/processing-pipelines.js';
 import { WorkerModule } from '../../src/runtime/worker.module.js';
 
 const mode = process.env.WORKER_PROCESS_MODE ?? 'hang';
@@ -36,14 +36,6 @@ if (mode === 'hang') {
     });
   }
   builder = builder.overrideProvider(PipelineHandlers).useValue(registry);
-}
-if (mode === 'hang-on-rendition') {
-  // Production pipelines plus video, which production registers only once it can finish.
-  builder = builder.overrideProvider(PipelineHandlers).useFactory({
-    inject: [ProcessingPipelines],
-    factory: (pipelines: ProcessingPipelines) =>
-      pipelines.registry().register('video', pipelines.handler('video')),
-  });
 }
 
 const moduleRef = await builder.compile();

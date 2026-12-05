@@ -2,17 +2,22 @@ import { Injectable } from '@nestjs/common';
 import { Clock } from '../../../common/clock/clock.js';
 import { ConcurrencyConflictError } from '../../../common/errors/domain-error.js';
 import { IdGenerator } from '../../../common/id/id-generator.js';
+import { RequestContext } from '../../../common/request-context/request-context.js';
 import type { Prisma } from '../../../generated/prisma/client.js';
 import { TransactionalPrisma } from '../../../lib/database/transactional-prisma.js';
 import { AssetRepository } from '../application/ports/asset.repository.js';
-import { Asset, type AssetStatusChanged } from '../domain/asset.js';
+import { Asset, eventData, type AssetStatusChanged } from '../domain/asset.js';
+import type { AssetStatus } from '../domain/asset-status.js';
 import {
   assetStatusCodec,
   assetTypeCodec,
   jsonObject,
 } from './prisma-mappers.js';
 
-/** Version of the outbox payload shape. Bump it when the payload changes incompatibly. */
+/**
+ * The webhook envelope's `schemaVersion` (ADR 022). Bump it when `data` changes
+ * incompatibly; adding a field is compatible.
+ */
 export const OUTBOX_SCHEMA_VERSION = 1;
 
 type AssetRow = Prisma.AssetGetPayload<object>;
@@ -30,6 +35,101 @@ export class PrismaAssetRepository extends AssetRepository {
   async findById(id: string): Promise<Asset | null> {
     const row = await this.prisma.db.asset.findUnique({ where: { id } });
     return row ? toDomain(row) : null;
+  }
+
+  async lockById(id: string): Promise<Asset | null> {
+    if (!this.prisma.inTransaction) {
+      throw new Error('AssetRepository.lockById needs a transaction');
+    }
+    await this.prisma.db
+      .$queryRaw`SELECT id FROM assets WHERE id = ${id} FOR UPDATE`;
+    return this.findById(id);
+  }
+
+  async findStatus(id: string): Promise<AssetStatus | null> {
+    const row = await this.prisma.db.asset.findUnique({
+      where: { id },
+      select: { status: true },
+    });
+    return row ? assetStatusCodec.fromDb(row.status) : null;
+  }
+
+  async recordDetach(id: string, at: Date): Promise<void> {
+    await this.prisma.db.asset.updateMany({
+      where: { id },
+      data: { lastDetachedAt: at },
+    });
+  }
+
+  async findCollectableIds(input: {
+    settledBefore: Date;
+    limit: number;
+  }): Promise<string[]> {
+    const rows = await this.prisma.db.$queryRaw<{ id: string }[]>`
+      SELECT a.id FROM assets AS a
+      WHERE NOT EXISTS (SELECT 1 FROM asset_references AS r WHERE r.asset_id = a.id)
+        AND (
+          (a.status IN ('ready', 'failed')
+            AND a.status_changed_at < ${input.settledBefore}
+            AND (a.last_detached_at IS NULL OR a.last_detached_at < ${input.settledBefore}))
+          OR a.status = 'expired'
+        )
+      ORDER BY a.status_changed_at, a.id
+      LIMIT ${input.limit}`;
+    return rows.map((row) => row.id);
+  }
+
+  async findStatuses(
+    ids: readonly string[],
+  ): Promise<ReadonlyMap<string, AssetStatus>> {
+    const statuses = new Map<string, AssetStatus>();
+    for (let i = 0; i < ids.length; i += 1000) {
+      const rows = await this.prisma.db.asset.findMany({
+        where: { id: { in: ids.slice(i, i + 1000) } },
+        select: { id: true, status: true },
+      });
+      for (const row of rows) {
+        statuses.set(row.id, assetStatusCodec.fromDb(row.status));
+      }
+    }
+    return statuses;
+  }
+
+  async findIdsInStatusSince(input: {
+    status: AssetStatus;
+    changedBefore: Date;
+    limit: number;
+  }): Promise<string[]> {
+    const rows = await this.prisma.db.asset.findMany({
+      where: {
+        status: assetStatusCodec.toDb(input.status),
+        statusChangedAt: { lt: input.changedBefore },
+      },
+      select: { id: true },
+      orderBy: [{ statusChangedAt: 'asc' }, { id: 'asc' }],
+      take: input.limit,
+    });
+    return rows.map((row) => row.id);
+  }
+
+  purgeTombstones(deletedBefore: Date, limit: number): Promise<number> {
+    // Sessions and anything left go with the row (ON DELETE CASCADE); outbox rows stay.
+    return this.prisma.db.$executeRaw`
+      DELETE FROM assets WHERE id IN (
+        SELECT id FROM assets
+        WHERE status = 'deleted' AND status_changed_at < ${deletedBefore}
+        ORDER BY status_changed_at
+        LIMIT ${limit})`;
+  }
+
+  async findIdsInStatus(status: AssetStatus, limit: number): Promise<string[]> {
+    const rows = await this.prisma.db.asset.findMany({
+      where: { status: assetStatusCodec.toDb(status) },
+      select: { id: true },
+      orderBy: [{ statusChangedAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+    });
+    return rows.map((row) => row.id);
   }
 
   async findManyByIds(ids: readonly string[]): Promise<Asset[]> {
@@ -54,8 +154,8 @@ export class PrismaAssetRepository extends AssetRepository {
           metadata: p.metadata as Prisma.InputJsonObject,
           detectedContentType: p.detectedContentType,
           errorCode: p.errorCode,
-          attached: p.attached,
           profileVersion: p.profileVersion,
+          statusChangedAt: p.statusChangedAt,
           createdAt: p.createdAt,
           updatedAt: p.updatedAt,
         },
@@ -79,8 +179,8 @@ export class PrismaAssetRepository extends AssetRepository {
           metadata: p.metadata as Prisma.InputJsonObject,
           detectedContentType: p.detectedContentType,
           errorCode: p.errorCode,
-          attached: p.attached,
           profileVersion: p.profileVersion,
+          statusChangedAt: p.statusChangedAt,
           updatedAt: p.updatedAt,
         },
       });
@@ -100,6 +200,8 @@ export class PrismaAssetRepository extends AssetRepository {
   ): Promise<void> {
     if (events.length === 0) return;
     const now = this.clock.now();
+    // The request that caused the change (an API call); none for the worker's own work.
+    const correlationId = RequestContext.correlationId() ?? null;
     await this.prisma.db.outboxEvent.createMany({
       data: events.map((e) => ({
         id: this.ids.generate('evt'),
@@ -107,14 +209,11 @@ export class PrismaAssetRepository extends AssetRepository {
         schemaVersion: OUTBOX_SCHEMA_VERSION,
         assetId: e.assetId,
         assetVersion: e.assetVersion,
-        payload: {
-          assetType: e.assetType,
-          from: e.from,
-          status: e.to,
-          errorCode: e.errorCode,
-        },
+        payload: eventData(e) as Prisma.InputJsonObject,
         occurredAt: e.occurredAt,
+        correlationId,
         nextAttemptAt: e.occurredAt,
+        deliveryStartedAt: e.occurredAt,
         createdAt: now,
       })),
     });
@@ -130,8 +229,9 @@ function toDomain(row: AssetRow): Asset {
     metadata: jsonObject(row.metadata),
     detectedContentType: row.detectedContentType,
     errorCode: row.errorCode,
-    attached: row.attached,
     profileVersion: row.profileVersion,
+    statusChangedAt: row.statusChangedAt,
+    lastDetachedAt: row.lastDetachedAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   });

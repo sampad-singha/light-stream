@@ -84,3 +84,18 @@ redis-cli LLEN streaming:document:wait              # waiting jobs
 
 The database has the full history: `processing_jobs` (status, attempts, errorCode, timestamps)
 and the asset's outbox events. Queue metrics and alerts come in Task 15.
+
+## The maintenance queue
+
+Consumed by every worker (one job at a time, `JOB_MAINTENANCE_*`). Job types so far
+([ADR 024](adr/024-references-deletion-and-lifecycle.md)):
+
+| Type | Job id | What |
+|---|---|---|
+| `asset.delete` | `delete-{assetId}` | Deletes an asset in `deleting`: waits for its running processing (deferred, no attempt used, up to `ASSET_DELETE_WAIT_FOR_JOBS`), blocks it at the edge, deletes its objects, then its rows, and writes `asset.deleted`. Enqueued by `DELETE /assets/{id}` and by GC. |
+
+A delete job that fails for good logs `ALERT maintenance job … failed for good`; the asset stays
+`deleting`, and the lost-work reconciler enqueues its job again after 15 min (ADR 025).
+
+Scheduled maintenance (GC, sweeps, purges, the reconcilers) doesn't use the queue: each
+worker's scheduler runs it under a PostgreSQL lease (docs/maintenance.md).

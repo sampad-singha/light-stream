@@ -8,5 +8,7 @@ export default defineConfig({
     globals: true,
     root: './',
     include: ['**/*.spec.ts'],
+    // The edge Worker is its own package with its own runner (edge/cloudflare-worker).
+    exclude: ['**/node_modules/**', 'dist/**', 'edge/**'],
   },
 });

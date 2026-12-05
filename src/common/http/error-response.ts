@@ -18,9 +18,17 @@ export interface ErrorResponse {
 /** HTTP status for domain and port errors, by their stable code. Unlisted: 422. */
 const DOMAIN_STATUS: Readonly<Record<string, number>> = {
   ASSET_NOT_FOUND: HttpStatus.NOT_FOUND,
+  // References and deletion (ADR 024).
+  ASSET_ATTACHED: HttpStatus.CONFLICT,
+  ASSET_DELETED: HttpStatus.CONFLICT,
+  ASSET_NOT_FAILED: HttpStatus.CONFLICT,
   UPLOAD_NOT_FOUND: HttpStatus.NOT_FOUND,
   OBJECT_NOT_FOUND: HttpStatus.NOT_FOUND,
   INVALID_STATE_TRANSITION: HttpStatus.CONFLICT,
+  // Delivery (ADR 023). NOT_DELIVERABLE uses the default 422.
+  ASSET_NOT_READY: HttpStatus.CONFLICT,
+  DELIVERY_NOT_CONFIGURED: HttpStatus.SERVICE_UNAVAILABLE,
+  EDGE_DENY_LIST_NOT_CONFIGURED: HttpStatus.SERVICE_UNAVAILABLE,
   CONCURRENCY_CONFLICT: HttpStatus.CONFLICT,
   MULTIPART_UPLOAD_NOT_FOUND: HttpStatus.CONFLICT,
   // Upload sessions (ADR 016). The 422s (UPLOAD_TOO_LARGE, CONTENT_TYPE_NOT_ALLOWED,
@@ -115,11 +123,12 @@ export function domainErrorStatus(code: string): number {
 
 /**
  * A domain error as the `ApiError` it is rendered as, or `null` when it maps to a 5xx
- * (a bug, never the caller's input, so its message isn't exposed).
+ * (a bug, never the caller's input, so its message isn't exposed). 503 is the exception:
+ * "not configured here" is an operational state, and its message names no internals.
  */
 export function toApiError(error: DomainError): ApiError | null {
   const status = domainErrorStatus(error.code);
-  if (status >= 500) return null;
+  if (status >= 500 && status !== HttpStatus.SERVICE_UNAVAILABLE) return null;
   return new ApiError(
     status,
     error.code,

@@ -4,6 +4,13 @@
 - Date: 2026-11-28
 - Task: 3
 
+> **Amended by ADR 024 (Task 13):** originals are `originals/{assetType}/{assetId}/source`, so
+> lifecycle rules can target video originals by prefix; the upload session records each key.
+>
+> **Amended by ADR 023 (Task 12):** the delivered file of a document, generic file or image
+> has one fixed key, `outputs/{assetId}/file`, so the edge verifier finds it from the asset
+> id; the download name comes from the URL. `safeFileName()` was removed.
+
 ## Decision
 **Buckets.** Two logical buckets, named by config:
 - `STORAGE_ORIGINALS_BUCKET` (dev: `streaming-originals`)
@@ -22,9 +29,8 @@ bucket and nothing else changes. Separate buckets are the default because:
 - asset IDs must match `ast_` + ULID
 - profile versions are positive integers
 - rendition, variant and thumbnail names are lowercase and URL-safe
-- document file names go through `safeFileName()`: the path is dropped, only `[A-Za-z0-9._-]`
-  is kept, the stem is capped at 100 characters, the extension is lowercased, and the result
-  is never empty
+- ~~document file names go through `safeFileName()`~~ (removed in Task 12: the delivered file
+  is always `outputs/{assetId}/file`, ADR 023)
 
 No caller can build a key that escapes its asset's prefix.
 

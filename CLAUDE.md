@@ -42,6 +42,30 @@ patterns and architecture decisions, not generic Node.js approaches.
   that is auto-created, migrated once, and truncated between tests, and on separate
   `TEST_STORAGE_*` buckets, and a separate Redis database (`TEST_REDIS_URL`, default
   `REDIS_URL` db 15) with queue prefix `streaming-test`. Never the dev database, buckets or queues.
+- The video test suite also plays HLS in a branded Chrome or Edge (hls.js + playwright-core;
+  `PLAYBACK_BROWSER_CHANNEL` picks one; Playwright's own Chromium can't play H.264)
+- Pipelines are switched per type: `PIPELINE_{VIDEO,DOCUMENT,IMAGE,FILE}_ENABLED`. Video is off
+  by default and stays off in production until after Task 12 (ADR 021); tests that need it
+  override `PipelineSettings`, or pass `PIPELINE_VIDEO_ENABLED=true` to a spawned worker
+- Webhooks to Main go only through the outbox (written in the change's transaction) and the
+  worker's dispatcher; `WEBHOOK_URL` unset = nothing sent. Tests run it only against their fake
+  Main (`WEBHOOK_DISPATCHER_ENABLED=false` in the int env). Never put a signing secret in git
+  (docs/webhooks.md, ADR 022)
+- The edge verifier is its own package, `edge/cloudflare-worker/` (Cloudflare Worker, Vitest 5 in
+  workerd): `npm run test:edge` (after `npm ci --prefix edge/cloudflare-worker`). Deployed by hand
+  with `wrangler deploy --env …` (docs/delivery.md), never from CI
+- Delivery tokens follow ADR 023 §1; any change to the format or the edge paths regenerates
+  `docs/delivery-token-vectors.json` (`npm run delivery:vectors`), which both test suites check.
+  Edge paths map to keys from object-keys.ts only. Tests never write to a real KV deny list
+  (`EDGE_DENY_LIST=none` in the int env)
+- Deletion and GC (ADR 024): long-running work watches its asset with `ProcessingCancellation`
+  and stops at `deleting` (`AssetDeletedError`, permanent). Attach and deletion lock the asset
+  row (`AssetRepository.lockById`) inside a transaction. GC defaults to dry run
+  (`ASSET_GC_DRY_RUN=true`)
+- Scheduled maintenance (ADR 025) runs from each worker's `MaintenanceScheduler` under a
+  PostgreSQL lease (`LockPort`), never as BullMQ repeatable jobs; add a job to the list in
+  src/module/maintenance/maintenance.module.ts, safe to run at any time. Tests run jobs with
+  `runOnce` (`MAINTENANCE_ENABLED=false` in the int env); `flushTestRedis` refuses the dev database
 - `npm run test:storage` — the StoragePort contract suite alone (no DB/Redis); point it at
   R2/S3 with env vars only (docs/storage-providers.md)
 - `npm run test:r2-events` — opt-in live test against real R2 + Cloudflare Queue; skipped
@@ -49,7 +73,9 @@ patterns and architecture decisions, not generic Node.js approaches.
 - `npm run db:migrate` — apply migrations (never run on boot). Write migrations that work on
   a non-empty table (the test DB keeps rows between runs)
 - File access goes only through `StoragePort`; object keys only from
-  src/module/asset/domain/object-keys.ts. Never download a whole file to inspect it: read
+  src/module/asset/domain/object-keys.ts. Read an original from its upload session
+  (`session.original`), never by rebuilding its key: older originals keep their old key
+  until `npm run storage:relocate` moves them (ADR 024). Never download a whole file to inspect it: read
   ranges (`StorageByteSource`); never extract archives (ADR 019)
 - Errors a retry can't fix (the file is the problem) declare `readonly permanent = true`:
   the job fails on that attempt (ADR 019)
@@ -62,7 +88,9 @@ patterns and architecture decisions, not generic Node.js approaches.
 
 - Routes are `/internal/v{n}/…` (global prefix + URI versioning, set in
   src/runtime/configure-api-app.ts); controllers declare `version: '1'`
-- Every route requires a service token (global guard); only health probes are `@Public()`
+- Every route requires a service token (global guard); only health probes are `@Public()`.
+  Tokens need scope `streaming:internal`; `/admin/…` routes (and `@RequireScope(SERVICE_SCOPES.admin)`)
+  need `streaming:admin` (ADR 022)
 - Controllers go in `*HttpModule`s imported by ApiModule only — never by WorkerModule;
   consumers go in `*EventsModule`s / `*JobsModule`s imported by WorkerModule only (ADR 017, 018)
 - Validate with Zod (`@Body({ schema })`, `@Param(name, { schema })`); document responses

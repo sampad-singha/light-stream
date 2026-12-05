@@ -5,7 +5,7 @@ import {
   type PresignedPart,
   type PresignedRequest,
 } from '../../../../common/storage/storage.port.js';
-import { ObjectKeys, type ObjectKeyRef } from '../../domain/object-keys.js';
+import type { ObjectKeyRef } from '../../domain/object-keys.js';
 import type { UploadSession } from '../../domain/upload-session.js';
 import { UploadSessionRepository } from '../ports/upload-session.repository.js';
 import { UploadSettings } from './upload-settings.js';
@@ -23,9 +23,9 @@ export class UploadStorage {
     private readonly clock: Clock,
   ) {}
 
-  /** The original's location, always derived from the asset id (README §11). */
+  /** The original's location: the key the session was created with (README §11). */
   original(session: UploadSession): ObjectKeyRef {
-    return ObjectKeys.original(session.assetId);
+    return session.original;
   }
 
   /**

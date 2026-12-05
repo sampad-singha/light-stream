@@ -29,7 +29,8 @@ export function buildOpenApiDocument(app: INestApplication): OpenAPIObject {
         type: 'http',
         scheme: 'bearer',
         bearerFormat: 'JWT (EdDSA)',
-        description: 'Service token signed by Main (ADR 014)',
+        description:
+          'Service token signed by Main (ADR 014). Its `scope` claim needs `streaming:internal`; admin routes need `streaming:admin` instead (ADR 022).',
       },
       'service-token',
     )

@@ -1,4 +1,4 @@
-import { mkdir, readdir, rm, statfs } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,6 +16,8 @@ import type { Env } from '../../config/env.schema.js';
 /** `{host}.{pid}.{label}`: whose a workspace is, so a sweep never touches a live one. */
 const OWNER = /^(.+)\.(\d+)\.[^.]+$/;
 const SAFE_LABEL = /[^A-Za-z0-9_-]/g;
+/** This process's own workspace that no job has open is removed only past this age. */
+const LEFTOVER_MIN_AGE_MS = 60 * 60 * 1000;
 
 /**
  * `Workspaces` on a local directory (`WORKER_TEMP_DIR`; ADR 020). Each workspace is named
@@ -31,6 +33,8 @@ export class LocalWorkspaces
   private readonly logger = new Logger(LocalWorkspaces.name);
   private readonly root: string;
   private readonly host = hostname().replace(SAFE_LABEL, '_');
+  /** Paths of workspaces open in this process. */
+  private readonly open_ = new Set<string>();
 
   constructor(config: ConfigService<Env, true>) {
     super();
@@ -61,10 +65,14 @@ export class LocalWorkspaces
     // Left by an earlier attempt in this same process: start clean.
     await rm(path, { recursive: true, force: true });
     await mkdir(path, { recursive: true });
+    this.open_.add(path);
     return {
       path,
       file: (name) => join(path, name),
-      remove: () => rm(path, { recursive: true, force: true }),
+      remove: async () => {
+        await rm(path, { recursive: true, force: true });
+        this.open_.delete(path);
+      },
     };
   }
 
@@ -80,11 +88,30 @@ export class LocalWorkspaces
       const owner = OWNER.exec(entry);
       if (!owner || owner[1] !== this.host) continue;
       const pid = Number(owner[2]);
-      if (pid === process.pid || isRunning(pid)) continue;
-      await rm(join(this.root, entry), { recursive: true, force: true });
+      const path = join(this.root, entry);
+      if (pid === process.pid) {
+        // Ours: only one no job has open, and old enough that it isn't being opened now.
+        if (
+          this.open_.has(path) ||
+          !(await olderThan(path, LEFTOVER_MIN_AGE_MS))
+        ) {
+          continue;
+        }
+      } else if (isRunning(pid)) {
+        continue;
+      }
+      await rm(path, { recursive: true, force: true });
       removed++;
     }
     return removed;
+  }
+}
+
+async function olderThan(path: string, ageMs: number): Promise<boolean> {
+  try {
+    return Date.now() - (await stat(path)).mtimeMs > ageMs;
+  } catch {
+    return false;
   }
 }
 

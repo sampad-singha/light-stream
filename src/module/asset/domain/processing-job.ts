@@ -29,6 +29,8 @@ export interface ProcessingJobProps {
   checkpoints: readonly Checkpoint[];
   progress: number;
   errorCode: string | null;
+  /** How many lost jobs this one replaces: 0 for the first (ADR 025). */
+  recoveryCount: number;
   startedAt: Date | null;
   finishedAt: Date | null;
   createdAt: Date;
@@ -61,6 +63,34 @@ export class ProcessingJob {
       checkpoints: [],
       progress: 0,
       errorCode: null,
+      recoveryCount: 0,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: input.at,
+      updatedAt: input.at,
+    });
+  }
+
+  /**
+   * A new job replacing `lost`, whose queue job vanished (ADR 025). It keeps the steps `lost`
+   * completed, except those listed in `redo` (a video's fan-out runs again, to enqueue only
+   * the renditions not yet done), and counts one more recovery.
+   */
+  static replacing(
+    lost: ProcessingJob,
+    input: { id: string; at: Date; redo?: readonly string[] },
+  ): ProcessingJob {
+    const redo = new Set(input.redo ?? []);
+    return new ProcessingJob({
+      id: input.id,
+      assetId: lost.assetId,
+      pipeline: lost.pipeline,
+      status: 'queued',
+      attempts: 0,
+      checkpoints: lost.checkpoints.filter((c) => !redo.has(c.step)),
+      progress: lost.props.progress,
+      errorCode: null,
+      recoveryCount: lost.recoveryCount + 1,
       startedAt: null,
       finishedAt: null,
       createdAt: input.at,
@@ -92,6 +122,12 @@ export class ProcessingJob {
   }
   get errorCode(): string | null {
     return this.props.errorCode;
+  }
+  get recoveryCount(): number {
+    return this.props.recoveryCount;
+  }
+  get updatedAt(): Date {
+    return this.props.updatedAt;
   }
   /** `succeeded` or `failed`: it never runs again. */
   get isFinished(): boolean {

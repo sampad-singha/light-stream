@@ -7,6 +7,10 @@ import { z } from 'zod';
 import { ASSET_OUTPUT_KINDS } from '../../domain/asset-output.js';
 import { ASSET_STATUSES, ASSET_TYPES } from '../../domain/asset-status.js';
 import { ASSET_ID_PATTERN, UPLOAD_ID_PATTERN } from '../../domain/ids.js';
+import {
+  REF_ID_PATTERN,
+  REF_TYPE_PATTERN,
+} from '../../domain/asset-reference.js';
 
 export const assetIdSchema = z
   .string()
@@ -35,7 +39,13 @@ export const assetViewSchema = z
       .describe(
         'Increments on every status change; compare with webhook assetVersion',
       ),
-    attached: z.boolean(),
+    attached: z
+      .boolean()
+      .describe('At least one of Main’s records uses it (attach / detach)'),
+    referenceCount: z
+      .number()
+      .int()
+      .describe('How many of Main’s records use it'),
     errorCode: z.string().nullable().describe('Set when status is failed'),
     detectedContentType: z
       .string()
@@ -78,13 +88,41 @@ export type BatchGetAssetsResponse = z.infer<
   typeof batchGetAssetsResponseSchema
 >;
 
+export const attachmentRequestSchema = z
+  .strictObject({
+    refType: z
+      .string()
+      .regex(
+        REF_TYPE_PATTERN,
+        'must be lowercase: a-z 0-9 _ . -, starting with a letter',
+      )
+      .describe('Main’s record type, e.g. section_video'),
+    refId: z
+      .union([
+        z
+          .string()
+          .regex(REF_ID_PATTERN, 'must be 1-128 of A-Z a-z 0-9 _ . : -'),
+        z.number().int().nonnegative(),
+      ])
+      .transform(String)
+      .describe('Main’s record id (a number or a string; stored as text)'),
+  })
+  .meta({ id: 'AttachmentRequest' });
+export type AttachmentRequest = z.infer<typeof attachmentRequestSchema>;
+
 export const attachmentResponseSchema = z
-  .object({ assetId: assetIdSchema, attached: z.boolean() })
+  .object({
+    assetId: assetIdSchema,
+    attached: z.boolean(),
+    referenceCount: z.number().int(),
+  })
   .meta({ id: 'AttachmentResponse' });
+export type AttachmentResponse = z.infer<typeof attachmentResponseSchema>;
 
 export const assetStatusResponseSchema = z
   .object({ assetId: assetIdSchema, status: assetStatus })
   .meta({ id: 'AssetStatusResponse' });
+export type AssetStatusResponse = z.infer<typeof assetStatusResponseSchema>;
 
 export const deleteAssetQuerySchema = z.stringbool().optional();
 

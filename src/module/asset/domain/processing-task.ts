@@ -69,6 +69,28 @@ export class ProcessingTask {
     });
   }
 
+  /**
+   * A finished rendition carried over to the job replacing a lost one (ADR 025): its
+   * segments are already in storage, so it isn't encoded again.
+   */
+  static inherited(
+    done: ProcessingTask,
+    input: { processingJobId: string; at: Date },
+  ): ProcessingTask {
+    if (done.status !== 'succeeded') {
+      throw new Error(
+        `Only a succeeded task is inherited; ${done.id} is ${done.status}`,
+      );
+    }
+    return new ProcessingTask({
+      ...done.props,
+      id: `${input.processingJobId}-${done.name}`,
+      processingJobId: input.processingJobId,
+      createdAt: input.at,
+      updatedAt: input.at,
+    });
+  }
+
   static restore(props: ProcessingTaskProps): ProcessingTask {
     return new ProcessingTask({ ...props });
   }
@@ -99,6 +121,9 @@ export class ProcessingTask {
   }
   get waitingForDiskSince(): Date | null {
     return this.props.waitingForDiskSince;
+  }
+  get updatedAt(): Date {
+    return this.props.updatedAt;
   }
   get isFinished(): boolean {
     return this.props.status === 'succeeded' || this.props.status === 'failed';

@@ -1,6 +1,5 @@
 import { Injectable } from '@nestjs/common';
 import { ContentScanner } from '../../../../../common/media/content-scanner.port.js';
-import { ObjectKeys } from '../../../domain/object-keys.js';
 import {
   STEPS,
   type PipelineStep,
@@ -18,9 +17,9 @@ export class ContentScanStep implements PipelineStep {
 
   constructor(private readonly scanner: ContentScanner) {}
 
-  async run({ asset, session, run }: StepContext): Promise<void> {
+  async run({ session, run }: StepContext): Promise<void> {
     await this.scanner.scan({
-      location: ObjectKeys.original(asset.id),
+      location: session.original,
       sizeBytes: session.expectedSizeBytes,
       signal: run.signal,
     });

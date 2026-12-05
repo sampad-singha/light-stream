@@ -28,6 +28,13 @@ export class PrismaAssetOutputRepository extends AssetOutputRepository {
     });
   }
 
+  async deleteByAsset(assetId: string): Promise<number> {
+    const { count } = await this.prisma.db.assetOutput.deleteMany({
+      where: { assetId },
+    });
+    return count;
+  }
+
   async listByAsset(assetId: string): Promise<AssetOutput[]> {
     return this.listByAssets([assetId]);
   }

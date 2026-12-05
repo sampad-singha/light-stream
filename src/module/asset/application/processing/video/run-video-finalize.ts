@@ -1,15 +1,23 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Clock } from '../../../../../common/clock/clock.js';
 import type { JobRun } from '../../../../../common/jobs/job-queue.port.js';
+import { TransactionRunner } from '../../../../../common/transaction/transaction-runner.js';
 import { ProcessingJobRepository } from '../../ports/processing-job.repository.js';
 import { ProcessingTaskRepository } from '../../ports/processing-task.repository.js';
 import { PipelineRunner } from '../pipeline-runner.js';
+import { FinalizeStep } from '../steps/finalize.step.js';
+import { MasterPlaylistStep } from './master-playlist.step.js';
+import { PosterStep } from './poster.step.js';
 import { RecordRenditionsStep } from './record-renditions.step.js';
+import { ThumbnailsStep } from './thumbnails.step.js';
 import { processingJobIdOf } from './video-jobs.js';
 
 /**
- * A video's finalize job (ADR 020): the queue runs it only once every rendition and the
- * audio succeeded. It continues the processing job's checkpointed steps:
- * renditions_recorded now; HLS packaging, thumbnails and `ready` in Task 10.
+ * A video's finalize job (ADRs 020, 021): the queue runs it only once every rendition and
+ * the audio succeeded. It continues the processing job's checkpointed steps:
+ * renditions_recorded → master_playlist → poster → thumbnails → finalizing (`ready`), then
+ * marks the job `succeeded`. A retry after a crash resumes at the first step not done, so
+ * no output is written twice and the ready event is written once.
  */
 @Injectable()
 export class RunVideoFinalize {
@@ -20,6 +28,12 @@ export class RunVideoFinalize {
     private readonly tasks: ProcessingTaskRepository,
     private readonly runner: PipelineRunner,
     private readonly recordRenditions: RecordRenditionsStep,
+    private readonly masterPlaylist: MasterPlaylistStep,
+    private readonly poster: PosterStep,
+    private readonly thumbnails: ThumbnailsStep,
+    private readonly finalizing: FinalizeStep,
+    private readonly transaction: TransactionRunner,
+    private readonly clock: Clock,
   ) {}
 
   async execute(run: JobRun): Promise<void> {
@@ -36,8 +50,13 @@ export class RunVideoFinalize {
       );
     }
     await this.runner.run(
-      // TODO(Task 10): HLS packaging, thumbnails, then finalizing (`ready`, job succeeded).
-      [this.recordRenditions],
+      [
+        this.recordRenditions,
+        this.masterPlaylist,
+        this.poster,
+        this.thumbnails,
+        this.finalizing,
+      ],
       {
         jobId,
         assetId: job.assetId,
@@ -47,6 +66,12 @@ export class RunVideoFinalize {
         signal: run.signal,
       },
     );
-    this.logger.log(`Job ${jobId}: every rendition is done`);
+    await this.transaction.run(async () => {
+      const current = await this.jobs.findById(jobId);
+      if (current?.status !== 'running') return;
+      current.succeed(this.clock.now());
+      await this.jobs.save(current);
+    });
+    this.logger.log(`Job ${jobId}: the video is ready`);
   }
 }

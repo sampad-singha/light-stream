@@ -147,3 +147,45 @@ describe('ProcessingJob', () => {
     expect(() => job.fail('', T1)).toThrow(MissingErrorCodeError);
   });
 });
+
+describe('ProcessingJob.replacing (a lost job, ADR 025)', () => {
+  const at = new Date('2026-12-05T12:00:00.000Z');
+  const later = new Date('2026-12-05T13:00:00.000Z');
+
+  it('keeps the completed steps (but those to redo), counts one more recovery, starts queued', () => {
+    const lost = ProcessingJob.create({
+      id: 'job_1',
+      assetId: 'ast_1',
+      pipeline: 'video',
+      at,
+    });
+    lost.start(at);
+    lost.completeStep('validation', at);
+    lost.completeStep('metadata_extraction', at);
+    lost.completeStep('transcoding', at);
+
+    const next = ProcessingJob.replacing(lost, {
+      id: 'job_2',
+      at: later,
+      redo: ['transcoding'],
+    });
+
+    expect(next.toProps()).toMatchObject({
+      id: 'job_2',
+      assetId: 'ast_1',
+      pipeline: 'video',
+      status: 'queued',
+      attempts: 0,
+      errorCode: null,
+      recoveryCount: 1,
+      createdAt: later,
+    });
+    expect(next.checkpoints.map((c) => c.step)).toEqual([
+      'validation',
+      'metadata_extraction',
+    ]);
+    expect(
+      ProcessingJob.replacing(next, { id: 'job_3', at: later }).recoveryCount,
+    ).toBe(2);
+  });
+});

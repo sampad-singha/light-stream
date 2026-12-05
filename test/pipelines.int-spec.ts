@@ -21,9 +21,7 @@ import {
   JobQueueSettings,
   jobQueueSettingsFromEnv,
 } from '../src/lib/jobs/job-queue-settings.js';
-import { PipelineHandlers } from '../src/module/asset/application/processing/pipeline-handlers.js';
 import { PipelineSettings } from '../src/module/asset/application/processing/pipeline-settings.js';
-import { ProcessingPipelines } from '../src/module/asset/application/processing/processing-pipelines.js';
 import { CompleteUpload } from '../src/module/asset/application/uploads/complete-upload.js';
 import { CreateUpload } from '../src/module/asset/application/uploads/create-upload.js';
 import type { AssetType } from '../src/module/asset/domain/asset-status.js';
@@ -31,6 +29,7 @@ import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { pipelineSettingsFromEnv } from '../src/module/asset/infrastructure/pipeline-settings.from-env.js';
 import { ProcessingJobConsumer } from '../src/module/asset/interfaces/jobs/processing-job.consumer.js';
 import { WorkerModule } from '../src/runtime/worker.module.js';
+import { deleteOriginals, originalOf } from './support/originals.js';
 import { resetDatabase } from './support/database.js';
 import { clearTestQueues } from './support/setup-redis.js';
 import { TEST_JOB_QUEUE_PREFIX } from './support/test-env.js';
@@ -96,13 +95,6 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
         factory: (config: ConfigService<Env, true>) =>
           (settings = pipelineSettingsFromEnv(config)),
       })
-      // Production pipelines, plus video (production registers it in Task 10).
-      .overrideProvider(PipelineHandlers)
-      .useFactory({
-        inject: [ProcessingPipelines],
-        factory: (pipelines: ProcessingPipelines) =>
-          pipelines.registry().register('video', pipelines.handler('video')),
-      })
       .overrideProvider(JobQueueSettings)
       .useFactory({
         inject: [ConfigService],
@@ -149,7 +141,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
     for (const { id } of await prisma.asset.findMany({
       select: { id: true },
     })) {
-      await storage.deletePrefix(ObjectKeys.originalsPrefix(id));
+      await deleteOriginals(storage, id);
       await storage.deletePrefix(ObjectKeys.outputsPrefix(id));
     }
   });
@@ -256,21 +248,18 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
       ]);
       expect(state.events).toEqual([
         'asset.uploaded',
-        'asset.queued',
         'asset.processing.started',
         'asset.processing.completed',
       ]);
       expect(state.outputs).toEqual([
         expect.objectContaining({
           kind: 'document',
-          objectKey: `outputs/${assetId}/file/Week_1_notes.pdf`,
+          objectKey: `outputs/${assetId}/file`,
           metadata: { contentType: 'application/pdf', sizeBytes: PDF.length },
         }),
       ]);
       expect(
-        await storage.headObject(
-          ObjectKeys.documentFile(assetId, 'Week 1 notes.pdf'),
-        ),
+        await storage.headObject(ObjectKeys.deliveredFile(assetId)),
       ).toMatchObject({
         sizeBytes: PDF.length,
         contentType: 'application/pdf',
@@ -299,7 +288,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
       expect(state.outputs).toHaveLength(1);
     });
 
-    it('serves a document under the extension of its real type', async () => {
+    it('publishes a document with the content type of its real type', async () => {
       // Declared as a PDF, really a DOCX: allowed for documents, so it passes as a DOCX.
       const { assetId, jobId } = await uploaded(
         'document',
@@ -315,9 +304,11 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
         status: 'ready',
         detectedContentType: DOCX,
       });
-      expect(state.outputs[0]?.objectKey).toBe(
-        `outputs/${assetId}/file/notes.docx`,
-      );
+      // One fixed key; the download name (with the real extension) comes from the URL.
+      expect(state.outputs[0]?.objectKey).toBe(`outputs/${assetId}/file`);
+      expect(
+        await storage.headObject(ObjectKeys.deliveredFile(assetId)),
+      ).toMatchObject({ contentType: DOCX });
       expect(logs.log).toContainEqual(
         `Asset ${assetId} was declared application/pdf but is ${DOCX}; using ${DOCX}`,
       );
@@ -401,7 +392,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
       );
       // Replaced in storage after the upload was verified.
       await storage.putObject({
-        ...ObjectKeys.original(assetId),
+        ...(await originalOf(prisma, assetId)),
         body: Buffer.concat([PDF, PDF]),
         contentType: 'application/pdf',
       });
@@ -450,7 +441,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
       expect(state.outputs).toEqual([
         expect.objectContaining({
           kind: 'image_original',
-          objectKey: `outputs/${assetId}/images/original.png`,
+          objectKey: `outputs/${assetId}/file`,
           metadata: {
             contentType: 'image/png',
             sizeBytes: png.length,
@@ -460,9 +451,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
         }),
       ]);
       expect(
-        await storage.headObject(
-          ObjectKeys.imageVariant(assetId, 'original', 'png'),
-        ),
+        await storage.headObject(ObjectKeys.deliveredFile(assetId)),
       ).toMatchObject({ contentType: 'image/png' });
       expect(logs.log).toContainEqual(
         `Asset ${assetId} was declared image/jpeg but is image/png; using image/png`,
@@ -571,7 +560,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
         expect(state.outputs).toEqual([
           expect.objectContaining({
             kind: 'file',
-            objectKey: `outputs/${assetId}/file/${fileName}`,
+            objectKey: `outputs/${assetId}/file`,
           }),
         ]);
       },
@@ -636,7 +625,7 @@ describe('Processing pipelines (worker, MinIO, BullMQ, FFmpeg)', () => {
         100 * 1024 * 1024,
       );
       expect(
-        (await storage.headObject(ObjectKeys.documentFile(assetId, 'bomb.zip')))
+        (await storage.headObject(ObjectKeys.deliveredFile(assetId)))
           ?.sizeBytes,
       ).toBe(bomb.length);
     });

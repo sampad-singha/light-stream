@@ -11,7 +11,7 @@ import { AssetRepository } from '../src/module/asset/application/ports/asset.rep
 import { Asset } from '../src/module/asset/domain/asset.js';
 import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { WorkerModule } from '../src/runtime/worker.module.js';
-import { bearer, createApiApp } from './support/api-app.js';
+import { bearer, createApiApp, serviceToken } from './support/api-app.js';
 import { resetDatabase } from './support/database.js';
 
 describe('internal API (/internal/v1)', () => {
@@ -67,6 +67,7 @@ describe('internal API (/internal/v1)', () => {
         status: 'uploaded',
         version: 2,
         attached: false,
+        referenceCount: 0,
         errorCode: null,
         detectedContentType: null,
         profileVersion: null,
@@ -135,19 +136,19 @@ describe('internal API (/internal/v1)', () => {
     });
   });
 
-  describe('planned endpoints', () => {
-    it('authenticate and validate first, then answer 501 NOT_IMPLEMENTED', async () => {
+  describe('admin retry', () => {
+    it('authenticates and validates first, then looks the asset up', async () => {
       const assetId = 'ast_01JDQ8Z5K3M4N5P6Q7R8S9T0VW';
 
-      await post(`/internal/v1/assets/not-an-id/attach`).expect(400);
-      const res = await post(`/internal/v1/assets/${assetId}/attach`).expect(
-        501,
-      );
-      expect(res.body.errorCode).toBe('NOT_IMPLEMENTED');
-      await request(app.getHttpServer())
-        .delete(`/internal/v1/assets/${assetId}`)
-        .set('Authorization', bearer())
-        .expect(501);
+      const admin = bearer(serviceToken({ scope: 'streaming:admin' }));
+      const retry = (id: string) =>
+        request(app.getHttpServer())
+          .post(`/internal/v1/assets/${id}/retry`)
+          .set('Authorization', admin);
+
+      await retry('not-an-id').expect(400);
+      const res = await retry(assetId).expect(404);
+      expect(res.body.errorCode).toBe('ASSET_NOT_FOUND');
     });
   });
 

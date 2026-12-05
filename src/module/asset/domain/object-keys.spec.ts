@@ -1,20 +1,21 @@
-import {
-  InvalidObjectKeyError,
-  ObjectKeys,
-  safeFileName,
-} from './object-keys.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { InvalidObjectKeyError, ObjectKeys } from './object-keys.js';
 
 const ID = 'ast_01JDQ8Z5K3M4N5P6Q7R8S9T0VW';
 
 describe('ObjectKeys', () => {
-  it('lays out originals in the originals bucket', () => {
-    expect(ObjectKeys.original(ID)).toEqual({
+  it('lays out originals in the originals bucket, under their type', () => {
+    expect(ObjectKeys.original('video', ID)).toEqual({
       bucket: 'originals',
-      key: `originals/${ID}/source`,
+      key: `originals/video/${ID}/source`,
     });
-    expect(ObjectKeys.originalsPrefix(ID)).toEqual({
+    expect(ObjectKeys.original('document', ID).key).toBe(
+      `originals/document/${ID}/source`,
+    );
+    expect(ObjectKeys.originalsPrefix('image', ID)).toEqual({
       bucket: 'originals',
-      prefix: `originals/${ID}/`,
+      prefix: `originals/image/${ID}/`,
     });
   });
 
@@ -51,10 +52,10 @@ describe('ObjectKeys', () => {
     expect(rendition.startsWith(master.replace('master.m3u8', ''))).toBe(true);
   });
 
-  it('lays out documents and image variants', () => {
-    expect(ObjectKeys.documentFile(ID, 'Week 1 Notes.PDF')).toEqual({
+  it('lays out the delivered file and image variants', () => {
+    expect(ObjectKeys.deliveredFile(ID)).toEqual({
       bucket: 'outputs',
-      key: `outputs/${ID}/file/Week_1_Notes.pdf`,
+      key: `outputs/${ID}/file`,
     });
     expect(ObjectKeys.imageVariant(ID, 'thumb_320', 'webp').key).toBe(
       `outputs/${ID}/images/thumb_320.webp`,
@@ -65,13 +66,17 @@ describe('ObjectKeys', () => {
   it.each([
     [
       'an asset id without its prefix',
-      () => ObjectKeys.original('01JDQ8Z5K3M4N5P6Q7R8S9T0VW'),
+      () => ObjectKeys.original('video', '01JDQ8Z5K3M4N5P6Q7R8S9T0VW'),
     ],
-    ['an asset id with a path', () => ObjectKeys.original('ast_../../etc')],
+    [
+      'an asset id with a path',
+      () => ObjectKeys.original('video', 'ast_../../etc'),
+    ],
     [
       'an upload id as asset id',
-      () => ObjectKeys.original('upl_01JDQ8Z5K3M4N5P6Q7R8S9T0VW'),
+      () => ObjectKeys.original('video', 'upl_01JDQ8Z5K3M4N5P6Q7R8S9T0VW'),
     ],
+    ['an unknown asset type', () => ObjectKeys.original('audio' as never, ID)],
     ['profile version 0', () => ObjectKeys.hlsMaster(ID, 0)],
     ['a fractional profile version', () => ObjectKeys.hlsMaster(ID, 1.5)],
     [
@@ -96,25 +101,29 @@ describe('ObjectKeys', () => {
   });
 });
 
-describe('safeFileName', () => {
-  it.each([
-    ['My Report (final).PDF', 'My_Report_final.pdf'],
-    ['../../etc/passwd', 'passwd'],
-    ['C:\\Users\\me\\slides.pptx', 'slides.pptx'],
-    ['résumé.docx', 'resume.docx'],
-    ['файл.pdf', 'file.pdf'],
-    ['.env', 'env'],
-    ['no-extension', 'no-extension'],
-    ['   ', 'file'],
-    ['archive.tar.gz', 'archive.tar.gz'],
-    ['weird.ext!!!', 'weird.ext'],
-  ])('%s → %s', (input, expected) => {
-    expect(safeFileName(input)).toBe(expected);
-  });
+describe('ObjectKeys and the edge verifier (docs/delivery-token-vectors.json)', () => {
+  const { routes } = JSON.parse(
+    readFileSync(
+      join(process.cwd(), 'docs', 'delivery-token-vectors.json'),
+      'utf8',
+    ),
+  ) as {
+    routes: {
+      path: string;
+      expected: { objectKey: string } | null;
+      objectKeys?: [string, ...unknown[]];
+    }[];
+  };
 
-  it('caps the stem at 100 characters and keeps the extension', () => {
-    const result = safeFileName(`${'a'.repeat(300)}.pdf`);
-
-    expect(result).toBe(`${'a'.repeat(100)}.pdf`);
+  it.each(
+    routes
+      .filter((r) => r.objectKeys)
+      .map((r) => [r.path, r.expected!.objectKey, r.objectKeys!] as const),
+  )('the edge path %s reads the key ObjectKeys builds', (_path, key, call) => {
+    const [fn, ...args] = call;
+    const build = ObjectKeys[fn as keyof typeof ObjectKeys] as (
+      ...a: unknown[]
+    ) => { key: string };
+    expect(build(...args).key).toBe(key);
   });
 });

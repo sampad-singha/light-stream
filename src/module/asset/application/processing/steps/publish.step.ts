@@ -1,18 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { Clock } from '../../../../../common/clock/clock.js';
 import { IdGenerator } from '../../../../../common/id/id-generator.js';
-import {
-  StoragePort,
-  type ObjectLocation,
-} from '../../../../../common/storage/storage.port.js';
+import { StoragePort } from '../../../../../common/storage/storage.port.js';
 import type { Asset } from '../../../domain/asset.js';
 import type { AssetOutputKind } from '../../../domain/asset-output.js';
-import {
-  extensionFor,
-  withExtensionFor,
-} from '../../../domain/file-extensions.js';
 import { ObjectKeys } from '../../../domain/object-keys.js';
-import type { UploadSession } from '../../../domain/upload-session.js';
 import { AssetOutputRepository } from '../../ports/asset-output.repository.js';
 import {
   STEPS,
@@ -23,11 +15,10 @@ import {
 
 /**
  * Makes the validated original deliverable (ADR 019). Originals are never served (ADR 012),
- * so the unchanged bytes are copied, inside storage, to the outputs:
- * - documents and files: `outputs/{assetId}/file/{name}`, the name's extension following
- *   the real type (a "notes.pdf" that is a DOCX is served as "notes.docx");
- * - images: `outputs/{assetId}/images/original.{ext}`.
- * The copy carries the detected content type. Copying again on a retry is harmless.
+ * so the unchanged bytes are copied, inside storage, to `outputs/{assetId}/file`: one fixed
+ * key for documents, files and images, which the edge finds from the asset id alone
+ * (ADR 023). The copy carries the detected content type, which the edge serves. Copying
+ * again on a retry is harmless.
  */
 @Injectable()
 export class PublishStep implements PipelineStep {
@@ -45,9 +36,10 @@ export class PublishStep implements PipelineStep {
     if (!contentType) {
       throw new Error(`Asset ${asset.id} is published before it was validated`);
     }
-    const { kind, location } = target(asset, session, contentType);
+    const kind = outputKind(asset);
+    const location = ObjectKeys.deliveredFile(asset.id);
     await this.storage.copyObject({
-      from: ObjectKeys.original(asset.id),
+      from: session.original,
       to: location,
       contentType,
     });
@@ -74,30 +66,13 @@ export class PublishStep implements PipelineStep {
   }
 }
 
-function target(
-  asset: Asset,
-  session: UploadSession,
-  contentType: string,
-): { kind: AssetOutputKind; location: ObjectLocation } {
+function outputKind(asset: Asset): AssetOutputKind {
   switch (asset.type) {
     case 'document':
     case 'file':
-      return {
-        kind: asset.type,
-        location: ObjectKeys.documentFile(
-          asset.id,
-          withExtensionFor(session.fileName, contentType),
-        ),
-      };
+      return asset.type;
     case 'image':
-      return {
-        kind: 'image_original',
-        location: ObjectKeys.imageVariant(
-          asset.id,
-          'original',
-          extensionFor(contentType) ?? 'img',
-        ),
-      };
+      return 'image_original';
     case 'video':
       throw new Error(
         'Videos are published as HLS (Tasks 9 and 10), not copied',

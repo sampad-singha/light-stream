@@ -15,8 +15,8 @@ import { TransactionalPrisma } from '../src/lib/database/transactional-prisma.js
 import { AssetRepository } from '../src/module/asset/application/ports/asset.repository.js';
 import { CreateUpload } from '../src/module/asset/application/uploads/create-upload.js';
 import { ExpireUploadSessions } from '../src/module/asset/application/uploads/expire-upload-sessions.js';
-import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { bearer, createApiApp, serviceToken } from './support/api-app.js';
+import { deleteOriginals, originalOf } from './support/originals.js';
 import { resetDatabase } from './support/database.js';
 import { FakeClock } from './support/fake-clock.js';
 
@@ -126,8 +126,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
     for (const { id } of await prisma.asset.findMany({
       select: { id: true },
     })) {
-      await storage.abortAllMultipartUploads(ObjectKeys.original(id));
-      await storage.deletePrefix(ObjectKeys.originalsPrefix(id));
+      await deleteOriginals(storage, id);
     }
   });
   afterAll(() => app.close());
@@ -174,10 +173,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       expect(after.jobs).toEqual([
         expect.objectContaining({ pipeline: 'document', status: 'queued' }),
       ]);
-      expect(after.events).toEqual([
-        ['asset.uploaded', 2],
-        ['asset.queued', 3],
-      ]);
+      expect(after.events).toEqual([['asset.uploaded', 2]]);
     });
 
     it('refuses to complete before the file is in storage, changing nothing', async () => {
@@ -201,7 +197,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       const { assetId, uploadId } = (await api.create(pdfUpload).expect(201))
         .body;
       await storage.putObject({
-        ...ObjectKeys.original(assetId),
+        ...(await originalOf(prisma, assetId)),
         body: Buffer.concat([PDF, Buffer.from('extra')]),
         contentType: 'application/pdf',
       });
@@ -260,7 +256,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
         status: 'queued',
         sizeBytes: SIZE,
       });
-      const original = ObjectKeys.original(assetId);
+      const original = await originalOf(prisma, assetId);
       expect(await storage.headObject(original)).toMatchObject({
         sizeBytes: SIZE,
         contentType: 'video/mp4',
@@ -275,10 +271,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       expect(after.jobs).toEqual([
         expect.objectContaining({ pipeline: 'video', status: 'queued' }),
       ]);
-      expect(after.events).toEqual([
-        ['asset.uploaded', 2],
-        ['asset.queued', 3],
-      ]);
+      expect(after.events).toEqual([['asset.uploaded', 2]]);
     });
 
     it('answers INCOMPLETE_UPLOAD while a part is missing, changes nothing, and completes once it arrives', async () => {
@@ -303,7 +296,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       expect(before.events).toEqual([]);
       // The multipart upload is untouched: storage still holds parts 1 and 3.
       const stored = await storage.listUploadedParts({
-        ...ObjectKeys.original(assetId),
+        ...(await originalOf(prisma, assetId)),
         uploadId: before.session.storageUploadId!,
       });
       expect(stored.map((p) => p.partNumber)).toEqual([1, 3]);
@@ -391,7 +384,8 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       expect(again.body).toEqual(first.body);
       const after = await rows(assetId);
       expect(after.jobs).toHaveLength(1);
-      expect(after.events).toHaveLength(2);
+      // asset.uploaded only: reaching queued writes no event (ADR 022 §4).
+      expect(after.events).toEqual([['asset.uploaded', 2]]);
     });
 
     // Several rounds: losing the race can surface as a version conflict or, when the
@@ -415,10 +409,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
         expect(results[2]!.body).toEqual(results[0]!.body);
         const after = await rows(assetId);
         expect(after.jobs).toHaveLength(1);
-        expect(after.events).toEqual([
-          ['asset.uploaded', 2],
-          ['asset.queued', 3],
-        ]);
+        expect(after.events).toEqual([['asset.uploaded', 2]]);
       }
     });
     it('gives the loser the winner’s result when it reads the session before the winner commits and the asset after', async () => {
@@ -506,7 +497,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       expect(session.storageUploadId).toEqual(expect.any(String));
       await expect(
         storage.listUploadedParts({
-          ...ObjectKeys.original(orphan!.assetId),
+          ...(await originalOf(prisma, orphan!.assetId)),
           uploadId: session.storageUploadId!,
         }),
       ).resolves.toEqual([]);
@@ -554,7 +545,7 @@ describe('Upload sessions (HTTP, MinIO)', () => {
       // Only the recorded multipart upload is left: racing losers aborted their own.
       expect(
         await storage.abortAllMultipartUploads(
-          ObjectKeys.original(results[0]!.assetId),
+          await originalOf(prisma, results[0]!.assetId),
         ),
       ).toBe(1);
     });
@@ -649,8 +640,7 @@ describe('Upload session expiry (HTTP, MinIO, controlled clock)', () => {
     for (const { id } of await prisma.asset.findMany({
       select: { id: true },
     })) {
-      await storage.abortAllMultipartUploads(ObjectKeys.original(id));
-      await storage.deletePrefix(ObjectKeys.originalsPrefix(id));
+      await deleteOriginals(storage, id);
     }
   });
   afterAll(() => app.close());
@@ -663,7 +653,7 @@ describe('Upload session expiry (HTTP, MinIO, controlled clock)', () => {
       .body;
     await uploadParts(api, multipart.uploadId, data, [1]);
     const orphan = await storage.createMultipartUpload({
-      ...ObjectKeys.original(multipart.assetId),
+      ...(await originalOf(prisma, multipart.assetId)),
       contentType: 'video/mp4',
     });
     // A single PUT that was uploaded but never completed.
@@ -702,7 +692,9 @@ describe('Upload session expiry (HTTP, MinIO, controlled clock)', () => {
           (e) => e.eventType,
         ),
       ).toEqual(['asset.expired']);
-      expect(await storage.headObject(ObjectKeys.original(assetId))).toBeNull();
+      expect(
+        await storage.headObject(await originalOf(prisma, assetId)),
+      ).toBeNull();
     }
     const session = await prisma.uploadSession.findUniqueOrThrow({
       where: { id: multipart.uploadId },
@@ -710,7 +702,7 @@ describe('Upload session expiry (HTTP, MinIO, controlled clock)', () => {
     for (const uploadId of [session.storageUploadId!, orphan.uploadId]) {
       await expect(
         storage.listUploadedParts({
-          ...ObjectKeys.original(multipart.assetId),
+          ...(await originalOf(prisma, multipart.assetId)),
           uploadId,
         }),
       ).rejects.toBeInstanceOf(MultipartUploadNotFoundError);
@@ -720,7 +712,7 @@ describe('Upload session expiry (HTTP, MinIO, controlled clock)', () => {
         .status,
     ).toBe('queued');
     expect(
-      await storage.headObject(ObjectKeys.original(done.assetId)),
+      await storage.headObject(await originalOf(prisma, done.assetId)),
     ).toMatchObject({ sizeBytes: PDF.length });
 
     // Safe to run again: nothing left to do.

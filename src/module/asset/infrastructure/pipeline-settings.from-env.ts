@@ -7,6 +7,16 @@ export function pipelineSettingsFromEnv(
   config: ConfigService<Env, true>,
 ): PipelineSettings {
   return {
+    enabled: {
+      video: config.get('PIPELINE_VIDEO_ENABLED', { infer: true }),
+      document: config.get('PIPELINE_DOCUMENT_ENABLED', { infer: true }),
+      image: config.get('PIPELINE_IMAGE_ENABLED', { infer: true }),
+      file: config.get('PIPELINE_FILE_ENABLED', { infer: true }),
+    },
+    disabledRecheckMs: config.get('PIPELINE_DISABLED_RECHECK', { infer: true }),
+    cancelCheckIntervalMs: config.get('PROCESSING_CANCEL_CHECK_INTERVAL', {
+      infer: true,
+    }),
     policies: uploadSettingsFromEnv(config).policies,
     headBytes: config.get('VALIDATION_HEAD_SIZE', { infer: true }),
     imageMaxPixels: config.get('IMAGE_MAX_PIXELS', { infer: true }),

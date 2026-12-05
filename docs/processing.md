@@ -8,9 +8,9 @@ images and generic files then become `ready`. Decisions:
 ## FFmpeg is required on the worker
 
 FFmpeg is installed, never bundled through npm. The worker checks at startup that `ffprobe`
-and `ffmpeg` run and that the build has what encoding needs: the filters `zscale` (the zimg
-library, for HDR tone mapping), `tonemap`, `fps` and `scale`, and the encoders `libx264` and
-`aac`. Its readiness (`/health/ready`) answers **503 with `ffmpeg: down`** until they do.
+and `ffmpeg` run and that the build has what encoding and packaging need: the filters `zscale`
+(the zimg library, for HDR tone mapping), `tonemap`, `fps`, `scale` and `select` (thumbnails),
+the encoders `libx264` and `aac`, and the muxers `hls` and `mp4`. Its readiness (`/health/ready`) answers **503 with `ffmpeg: down`** until they do.
 
 | Where | How |
 |---|---|
@@ -28,13 +28,28 @@ The api doesn't need FFmpeg and doesn't check for it.
 
 | Pipeline | Steps | Result |
 |---|---|---|
-| document (PDF, DOCX, PPTX) | validation → metadata_extraction → publishing → finalizing | `ready`; the file at `outputs/{assetId}/file/{name}` |
-| image (JPEG, PNG, WebP) | validation → metadata_extraction → image_variants → publishing → finalizing | `ready`; `outputs/{assetId}/images/original.{ext}`, plus WebP variants when on |
-| file (ZIP, CSV, TXT, XLSX, JSON) | validation → metadata_extraction → content_scan → publishing → finalizing | `ready`; the file at `outputs/{assetId}/file/{name}`, a ZIP never extracted |
-| video | validation → metadata_extraction → transcoding, then one child job per rendition and one for audio, then finalize (renditions_recorded) | Renditions at `outputs/{assetId}/v1/{rendition}/video.mp4`, audio at `outputs/{assetId}/v1/audio/audio.m4a` (ADR 020). Not consumed in production until Task 10 makes videos playable; video jobs wait |
+| document (PDF, DOCX, PPTX) | validation → metadata_extraction → publishing → finalizing | `ready`; the file at `outputs/{assetId}/file` |
+| image (JPEG, PNG, WebP) | validation → metadata_extraction → image_variants → publishing → finalizing | `ready`; the image at `outputs/{assetId}/file`, plus WebP variants (`images/w{width}.webp`) when on |
+| file (ZIP, CSV, TXT, XLSX, JSON) | validation → metadata_extraction → content_scan → publishing → finalizing | `ready`; the file at `outputs/{assetId}/file`, a ZIP never extracted |
+| video | validation → metadata_extraction → transcoding, then one child job per rendition and one for audio (each encodes, packages as HLS and uploads), then finalize: renditions_recorded → master_playlist → poster → thumbnails → finalizing | `ready`; HLS under `outputs/{assetId}/v{n}/`: `master.m3u8`, `{rendition}/` and `audio/` (`index.m3u8`, `init.mp4`, `seg_{i}.m4s`), `poster.jpg`, `thumbs/` (sheets + `thumbnails.vtt`). ADRs 020, 021. **Off unless `PIPELINE_VIDEO_ENABLED=true`** |
 
 Each step is checkpointed: a retry, or another worker after a crash, resumes at the first
 step not done.
+
+## Switching a pipeline off
+
+`PIPELINE_VIDEO_ENABLED` (default **false**), `PIPELINE_DOCUMENT_ENABLED`,
+`PIPELINE_IMAGE_ENABLED` and `PIPELINE_FILE_ENABLED` (default **true**). ADR 021 §8.
+
+- **Uploads are still accepted** and their jobs queued: the switch is about processing.
+- **A worker doesn't consume a queue all of whose pipelines are off.** At startup it logs
+  `Not consuming the video queue: video switched off, so its jobs wait`.
+- **A job for a switched-off pipeline that reaches a worker anyway** goes back to the queue
+  without using an attempt, and is checked again every `PIPELINE_DISABLED_RECHECK` (10 min).
+- **To process the backlog:** switch it on and restart the workers. Nothing fails while a
+  pipeline is off.
+- **Video in production stays off until after Task 12** and a manual end-to-end playback
+  check (PROJECT.md, Phase 10). Test environments switch it on.
 
 ## Configuration
 
@@ -59,6 +74,13 @@ step not done.
 | `VIDEO_DISK_SOURCE_FACTOR` / `VIDEO_DISK_HEADROOM` | `2` / `5GiB` | Free disk a video job needs: source × factor + headroom |
 | `VIDEO_DISK_RETRY_DELAY` / `VIDEO_DISK_MAX_WAIT` | `2m` / `6h` | Re-check delay while short of disk; total wait before `INSUFFICIENT_WORKER_DISK` |
 | `PROGRESS_WRITE_INTERVAL` | `10s` | Progress goes to the database at most this often |
+| `PIPELINE_{VIDEO,DOCUMENT,IMAGE,FILE}_ENABLED` | video `false`, others `true` | Whether workers process that pipeline (above) |
+| `PIPELINE_DISABLED_RECHECK` | `10m` | How often a job of a switched-off pipeline is checked again |
+| `POSTER_MAX_WIDTH` / `POSTER_QUALITY` | `1280` / `80` | Poster JPEG: at most this wide (never upscaled), this quality |
+| `POSTER_BLACK_LUMA_MAX` / `POSTER_FLAT_STDEV_MAX` | `20` / `5` | A candidate frame this dark (mean luma, 0–255) or this flat (luma standard deviation) is skipped |
+| `THUMBNAILS_ENABLED` | `true` | The thumbnail strip for scrubbing |
+| `THUMBNAIL_INTERVAL` / `THUMBNAIL_WIDTH` | `10s` / `160` | One frame this often, this wide |
+| `THUMBNAIL_COLUMNS` / `THUMBNAIL_ROWS` / `THUMBNAIL_QUALITY` | `10` / `10` / `70` | Tiles per sheet, and the sheets' JPEG quality |
 
 ## Video workers
 
@@ -76,7 +98,13 @@ step not done.
   workers: each rendition is its own job, so a video's renditions encode in parallel across
   workers.
 - **Timeouts:** each rendition gets `duration × 2 + 15 min` (30 min to 12 h). An encode with
-  no progress for 10 min (`FFMPEG_STALL_TIMEOUT`) is killed and retried.
+  no progress for 10 min (`FFMPEG_STALL_TIMEOUT`) is killed and retried. The finalize job
+  (master playlist, poster, thumbnails) gets the same timeout.
+- **Nothing intermediate is stored:** each rendition job encodes to its workspace, packages
+  the result as HLS there (`-c copy`, 6 s fMP4 segments), uploads the segments and then the
+  playlist, and deletes its files. The original stays; re-encodes start from it.
+- **Poster and thumbnails come from the stored renditions,** not the original: the poster
+  from the top rendition (init + one segment per candidate), the strip from the lowest.
 
 ## Error codes on failed assets
 

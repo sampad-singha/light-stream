@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   Injectable,
   Logger,
@@ -7,45 +8,25 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   MediaUnreadableError,
-  TranscodeStalledError,
   TranscoderPort,
   type AudioEncoding,
   type EncodeRun,
-  type MeasuredBitrate,
   type MediaProbe,
   type VideoEncoding,
 } from '../../common/media/transcoder.port.js';
 import type { Env } from '../../config/env.schema.js';
+import { runTool, toolFailure } from './run-tool.js';
 
-/** ffprobe's JSON is small; anything bigger than this is not what we asked for. */
-const MAX_STDOUT = 16 * 1024 * 1024;
-/** Kept for error messages. */
-const MAX_STDERR = 8 * 1024;
 const CHECK_TIMEOUT_MS = 10_000;
 /** While a tool is missing, readiness re-checks at most this often. */
 const RECHECK_INTERVAL_MS = 10_000;
-/** The tools' words for input they can read but not make sense of. */
-const UNREADABLE =
-  /Invalid data found|moov atom not found|could not find codec parameters|Invalid argument|End of file|no such stream|unknown format|Error while decoding/i;
-/** What encoding needs from the ffmpeg build (ADR 020): zscale is the zimg library. */
-const REQUIRED_FILTERS = ['zscale', 'tonemap', 'fps', 'scale'];
+/**
+ * What encoding (ADR 020) and packaging (ADR 021) need from the ffmpeg build: zscale is the
+ * zimg library; `select` picks the thumbnail frames; `hls` writes the segments.
+ */
+const REQUIRED_FILTERS = ['zscale', 'tonemap', 'fps', 'scale', 'select'];
 const REQUIRED_ENCODERS = ['libx264', 'aac'];
-
-interface ToolRun {
-  code: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-interface ToolOptions {
-  signal: AbortSignal;
-  /** Keep stdout (bounded) in the result. */
-  collect?: boolean;
-  /** Each stdout line; `alive()` tells the watchdog the tool is progressing. */
-  onLine?: (line: string, alive: () => void) => void;
-  /** Kill the tool when `alive()` isn't called for this long. */
-  stallTimeoutMs?: number;
-}
+const REQUIRED_MUXERS = ['hls', 'mp4'];
 
 /**
  * `TranscoderPort` on FFmpeg, run as child processes (ADRs 019, 020). Paths come from
@@ -98,7 +79,7 @@ export class FfmpegTranscoder
 
   async probe(input: string, signal: AbortSignal): Promise<MediaProbe> {
     const network = /^https?:\/\//i.test(input);
-    const run = await this.runTool(
+    const run = await runTool(
       this.ffprobePath,
       [
         '-v',
@@ -113,7 +94,7 @@ export class FfmpegTranscoder
       ],
       { signal, collect: true },
     );
-    if (run.code !== 0) throw failure('ffprobe', run);
+    if (run.code !== 0) throw toolFailure('ffprobe', run);
     return parseProbe(run.stdout);
   }
 
@@ -125,34 +106,75 @@ export class FfmpegTranscoder
     return this.encode(audioArgs(run.source, run.output, run.encoding), run);
   }
 
-  async measureBitrate(
-    file: string,
-    windowSeconds: number,
-    signal: AbortSignal,
-  ): Promise<MeasuredBitrate> {
-    const packets = new PacketTally(windowSeconds);
-    const run = await this.runTool(
-      this.ffprobePath,
+  async captureFrame(input: {
+    source: string;
+    atSeconds: number;
+    output: string;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const run = await runTool(
+      this.ffmpegPath,
       [
-        '-v',
+        '-hide_banner',
+        '-nostdin',
+        '-y',
+        // Before -i: a fast seek to the keyframe, then decoding up to the exact time.
+        '-ss',
+        input.atSeconds.toFixed(3),
+        '-i',
+        input.source,
+        '-map',
+        '0:v:0',
+        '-frames:v',
+        '1',
+        '-loglevel',
         'error',
-        '-select_streams',
-        'v:0',
-        '-show_entries',
-        'packet=pts_time,duration_time,size',
-        '-of',
-        'csv=p=0',
-        file,
+        input.output,
       ],
-      { signal, onLine: (line) => packets.add(line) },
+      { signal: input.signal },
     );
-    if (run.code !== 0) throw failure('ffprobe', run);
-    return packets.result();
+    if (run.code !== 0) throw toolFailure('ffmpeg', run);
+  }
+
+  async captureFrames(input: {
+    source: string;
+    everySeconds: number;
+    width: number;
+    outputDir: string;
+    signal: AbortSignal;
+  }): Promise<string[]> {
+    const run = await runTool(
+      this.ffmpegPath,
+      [
+        '-hide_banner',
+        '-nostdin',
+        '-y',
+        '-i',
+        input.source,
+        '-map',
+        '0:v:0',
+        // The first frame, then the first frame at least everySeconds after the last kept one.
+        '-vf',
+        // The comma inside the expression is escaped for the filtergraph parser.
+        `select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,${input.everySeconds})',scale=${input.width}:-2:flags=lanczos`,
+        '-fps_mode',
+        'vfr',
+        '-loglevel',
+        'error',
+        'frame_%05d.png',
+      ],
+      { signal: input.signal, cwd: input.outputDir },
+    );
+    if (run.code !== 0) throw toolFailure('ffmpeg', run);
+    return (await readdir(input.outputDir))
+      .filter((name) => /^frame_\d{5}\.png$/.test(name))
+      .sort()
+      .map((name) => join(input.outputDir, name));
   }
 
   private async encode(args: string[], run: EncodeRun): Promise<void> {
     let lastUs = -1;
-    const result = await this.runTool(this.ffmpegPath, args, {
+    const result = await runTool(this.ffmpegPath, args, {
       signal: run.signal,
       stallTimeoutMs: this.stallTimeoutMs,
       // `-progress pipe:1` writes key=value blocks; out_time_us is how far it has got.
@@ -167,13 +189,13 @@ export class FfmpegTranscoder
         }
       },
     });
-    if (result.code !== 0) throw failure('ffmpeg', result);
+    if (result.code !== 0) throw toolFailure('ffmpeg', result);
   }
 
   /** The ffprobe version, once both tools run and ffmpeg has what encoding needs. */
   private async capabilities(): Promise<string> {
     const signal = () => AbortSignal.timeout(CHECK_TIMEOUT_MS);
-    const version = await this.runTool(this.ffprobePath, ['-version'], {
+    const version = await runTool(this.ffprobePath, ['-version'], {
       signal: signal(),
       collect: true,
     });
@@ -183,8 +205,9 @@ export class FfmpegTranscoder
     for (const [list, required] of [
       ['-filters', REQUIRED_FILTERS],
       ['-encoders', REQUIRED_ENCODERS],
+      ['-muxers', REQUIRED_MUXERS],
     ] as const) {
-      const run = await this.runTool(this.ffmpegPath, ['-hide_banner', list], {
+      const run = await runTool(this.ffmpegPath, ['-hide_banner', list], {
         signal: signal(),
         collect: true,
       });
@@ -201,67 +224,6 @@ export class FfmpegTranscoder
     }
     return version.stdout.split('\n')[0]?.trim() ?? 'unknown version';
   }
-
-  private runTool(
-    binary: string,
-    args: readonly string[],
-    options: ToolOptions,
-  ): Promise<ToolRun> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(binary, args, {
-        signal: options.signal,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      let stdout = '';
-      let stderr = '';
-      let partial = '';
-      let stalled = false;
-      let watchdog: NodeJS.Timeout | undefined;
-      const alive = () => {
-        if (!options.stallTimeoutMs) return;
-        clearTimeout(watchdog);
-        watchdog = setTimeout(() => {
-          stalled = true;
-          child.kill('SIGKILL');
-        }, options.stallTimeoutMs);
-      };
-      alive();
-
-      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-        if (options.collect) {
-          stdout += chunk;
-          if (stdout.length > MAX_STDOUT) child.kill('SIGKILL');
-        }
-        if (!options.onLine) return;
-        const lines = (partial + chunk).split('\n');
-        partial = lines.pop() ?? '';
-        for (const line of lines) options.onLine(line.trim(), alive);
-      });
-      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-        stderr = (stderr + chunk).slice(-MAX_STDERR);
-      });
-      child.once('error', (error: NodeJS.ErrnoException) => {
-        clearTimeout(watchdog);
-        reject(
-          error.code === 'ENOENT' ? new Error(`${binary} not found`) : error,
-        );
-      });
-      child.once('close', (code) => {
-        if (partial && options.onLine) options.onLine(partial.trim(), alive);
-        clearTimeout(watchdog);
-        if (stalled) reject(new TranscodeStalledError(options.stallTimeoutMs!));
-        else resolve({ code, stdout, stderr });
-      });
-    });
-  }
-}
-
-/** A tool's failure: unreadable input (permanent upstream) or anything else (transient). */
-function failure(tool: string, run: ToolRun): Error {
-  const detail = run.stderr.trim().split('\n').at(-1) ?? `exit ${run.code}`;
-  if (UNREADABLE.test(run.stderr)) return new MediaUnreadableError(detail);
-  return new Error(`${tool} failed (exit ${run.code}): ${detail}`);
 }
 
 /**
@@ -387,58 +349,6 @@ export function audioArgs(
     'error',
     output,
   ];
-}
-
-/**
- * Bits per window of packets, for the peak bitrate a player sees per HLS segment. A window
- * the stream doesn't fill (the last one) counts its real length.
- */
-export class PacketTally {
-  private readonly windows = new Map<number, number>();
-  private bits = 0;
-  private start = Number.POSITIVE_INFINITY;
-  private end = 0;
-
-  constructor(private readonly windowSeconds: number) {}
-
-  /** One `pts_time,duration_time,size` line. */
-  add(line: string): void {
-    const [ptsText, durationText, sizeText] = line.split(',');
-    const pts = Number(ptsText);
-    const size = Number(sizeText);
-    if (!Number.isFinite(pts) || !Number.isFinite(size)) return;
-    const duration = Number(durationText);
-    this.bits += size * 8;
-    this.start = Math.min(this.start, pts);
-    this.end = Math.max(
-      this.end,
-      pts + (Number.isFinite(duration) ? duration : 0),
-    );
-    const window = Math.floor(pts / this.windowSeconds);
-    this.windows.set(window, (this.windows.get(window) ?? 0) + size * 8);
-  }
-
-  result(): MeasuredBitrate {
-    const length = this.end - Math.min(this.start, this.end);
-    if (length <= 0) {
-      return {
-        averageBitrate: 0,
-        peakBitrate: 0,
-        windowSeconds: this.windowSeconds,
-      };
-    }
-    let peak = 0;
-    for (const [window, bits] of this.windows) {
-      const from = window * this.windowSeconds;
-      const span = Math.min(this.windowSeconds, this.end - from);
-      if (span > 0) peak = Math.max(peak, bits / span);
-    }
-    return {
-      averageBitrate: Math.round(this.bits / length),
-      peakBitrate: Math.round(peak),
-      windowSeconds: this.windowSeconds,
-    };
-  }
 }
 
 interface ProbeStream {

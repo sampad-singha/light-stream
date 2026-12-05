@@ -21,6 +21,34 @@ export class MissingErrorCodeError extends DomainError {
   }
 }
 
+/**
+ * The asset is being deleted or is gone (ADR 024): no attach, and running work stops. Permanent:
+ * a processing job that meets it fails at once, with no retry.
+ */
+export class AssetDeletedError extends DomainError {
+  readonly code = 'ASSET_DELETED';
+  readonly permanent = true;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, status: string) {
+    super(`Asset ${assetId} is ${status}`);
+    this.details = { status };
+  }
+}
+
+/** Main's records still use the asset; deleting it needs `force` (and the admin scope). */
+export class AssetAttachedError extends DomainError {
+  readonly code = 'ASSET_ATTACHED';
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(assetId: string, referenceCount: number) {
+    super(
+      `Asset ${assetId} is used by ${referenceCount} record(s); detach them first, or delete with force`,
+    );
+    this.details = { referenceCount };
+  }
+}
+
 export class AssetNotFoundError extends DomainError {
   readonly code = 'ASSET_NOT_FOUND';
 

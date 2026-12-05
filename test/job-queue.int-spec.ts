@@ -33,7 +33,6 @@ import { RecordProcessingFailure } from '../src/module/asset/application/process
 import { CompleteUpload } from '../src/module/asset/application/uploads/complete-upload.js';
 import { CreateUpload } from '../src/module/asset/application/uploads/create-upload.js';
 import { Asset } from '../src/module/asset/domain/asset.js';
-import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { ProcessingJob } from '../src/module/asset/domain/processing-job.js';
 import {
   ProcessingJobConsumer,
@@ -41,6 +40,7 @@ import {
 } from '../src/module/asset/interfaces/jobs/processing-job.consumer.js';
 import { ApiModule } from '../src/runtime/api.module.js';
 import { WorkerModule } from '../src/runtime/worker.module.js';
+import { deleteOriginals } from './support/originals.js';
 import { resetDatabase } from './support/database.js';
 import { clearTestQueues } from './support/setup-redis.js';
 import { TEST_JOB_QUEUE_PREFIX } from './support/test-env.js';
@@ -157,7 +157,7 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
     for (const { id } of await prisma.asset.findMany({
       select: { id: true },
     })) {
-      await storage.deletePrefix(ObjectKeys.originalsPrefix(id));
+      await deleteOriginals(storage, id);
     }
   });
 
@@ -366,7 +366,6 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
       expect(state.job).toMatchObject({ attempts: 1, errorCode: null });
       expect(state.events).toEqual([
         'asset.uploaded',
-        'asset.queued',
         'asset.processing.started',
       ]);
       await vi.waitFor(async () =>
@@ -439,7 +438,6 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
       });
       expect(state.events).toEqual([
         'asset.uploaded',
-        'asset.queued',
         'asset.processing.started',
         'asset.processing.failed',
       ]);
@@ -524,7 +522,6 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
       });
       expect(state.events).toEqual([
         'asset.uploaded',
-        'asset.queued',
         'asset.processing.started',
         'asset.processing.failed',
       ]);
@@ -612,7 +609,6 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
       expect(state.job.attempts).toBe(2);
       expect(state.events).toEqual([
         'asset.uploaded',
-        'asset.queued',
         'asset.processing.started',
       ]);
       expect(await documents.getJob(jobId)).toMatchObject({
@@ -623,7 +619,7 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
 });
 
 describe('Job queue wiring', () => {
-  it('production consumes the document and image queues; video waits for Task 9; the api has no consumer', async () => {
+  it('by default consumes the document and image queues; video is switched off; the api has no consumer', async () => {
     const worker = await Test.createTestingModule({
       imports: [WorkerModule],
     }).compile();
@@ -641,7 +637,7 @@ describe('Job queue wiring', () => {
       expect(consumer.start()).toEqual(['document', 'image']);
       await consumer.stop();
       expect(logs).toContain(
-        'Not consuming the video queue: no handler for video yet, so its jobs wait',
+        'Not consuming the video queue: video switched off, so its jobs wait',
       );
       expect(() => api.get(ProcessingJobConsumer, { strict: false })).toThrow();
       expect(api.get(JobQueue, { strict: false })).toBeInstanceOf(

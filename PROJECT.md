@@ -15,7 +15,12 @@ and the reasons behind decisions are in [docs/adr/](docs/adr/).
 | 7 | Task 7 — Job queue infrastructure | Done (2026-12-01) |
 | 8 | Task 8 — Validation and metadata pipeline (all file types) | Done (2026-12-02) |
 | 9 | Task 9 — Video transcoding | Done (2026-12-03) |
-| 10 | Task 10 — HLS packaging and thumbnails | Next |
+| 10 | Task 10 — HLS packaging and thumbnails | Done (2026-12-05); video **off in production** until after Task 12 |
+| 11 | Task 11 — Outbox and webhooks to Main | Done (2026-12-05); Main must add the token `scope` claim in the same release |
+| 12 | Task 12 — Delivery tokens and edge verifier | Done (2026-12-05); the staging check on a real Cloudflare zone is deferred until that environment is set up |
+| 13 | Task 13 — References, deletion and storage lifecycle | Done (2026-12-05); GC in **dry run** for the first production week; GC scheduled in Task 14 |
+| 14 | Task 14 — Maintenance and reconciliation jobs | Done (2026-12-05); GC and orphan sweep in **dry run** for the first production week |
+| 15 | Task 15 — Observability and operations | Next |
 
 **Work needed on Main's side** is tracked in [its own section](#work-needed-on-mains-side) below.
 
@@ -1283,6 +1288,585 @@ The direct-to-storage pattern: the browser triggers completion, and the server c
 
 ---
 
+## Phase 10 — HLS packaging and thumbnails
+
+**Completed:** 2026-12-05 · **Plan task:** 10 · **Milestone:** M3 (Media ready); video is playable but **not yet enabled in production** (see Rollout)
+
+### Answers that shaped this phase
+- **Packaging:** FFmpeg behind a `PackagerPort` (Shaka Packager can replace it, e.g. for DRM).
+  - HLS, fMP4 segments, VOD playlists, 6 s segments on the 2 s keyframes.
+  - FFmpeg writes the segments and the per-rendition and audio playlists.
+  - **Our code writes the master** from known data: `CODECS`, `RESOLUTION`, `FRAME-RATE`, `BANDWIDTH` from the measured peak, `AVERAGE-BANDWIDTH`, the `AUDIO` group.
+  - **Every URI is relative.**
+- **Playlists:**
+  - the master lists the video renditions with one shared audio group
+  - **no audio-only variant** (a player could switch to it and show black); the audio playlist stays for a future "listen only" mode
+- **Intermediate files:**
+  - no encoded MP4 in storage: each rendition job encodes, segments, uploads, and deletes its local files
+  - the finalize job writes the master, the poster and the strip, then marks the asset ready
+  - the original is kept; re-encoding always starts from it
+- **Poster:**
+  - 10 % of the duration (at least 1 s); near-black or flat frames (thresholds in config) fall back to 20 %, 30 %, 5 %, then the first candidate
+  - 1280 px wide (or the source width), JPEG ~80, kind `poster`
+- **Thumbnail strip, on by default:** from the lowest rendition; a frame every 10 s, 160 px, 10 × 10 per JPEG sheet, a WebVTT index with relative `#xywh=` references; kinds `thumbnail_sheet` and `thumbnail_vtt`.
+- **Encryption:** none now; AES-128 or CENC later by re-packaging, with no re-encode.
+- **`ready` event data:**
+  - `durationSeconds`, the top rendition's `width`/`height`, `profileVersion`
+  - `renditions` (name, width, height, average and peak bitrate)
+  - `hasAudio`, `hasPoster`, `hasThumbnailStrip`
+  - no keys or URLs
+- **Rollout:** an on/off switch per pipeline. Video is **not** enabled in production yet. A test environment runs real sample lectures against the dev R2 bucket. Production after Task 12 and a manual end-to-end playback check.
+
+### Delivered
+
+**Ports and adapters**
+- **`PackagerPort`** (`src/common/media/packager.port.ts`) and **`FfmpegPackager`** (`src/lib/ffmpeg/`).
+  - `-c copy` into FFmpeg's HLS muxer: fMP4, VOD, `independent_segments`, `init.mp4` + `seg_{n}.m4s` + `index.m3u8`.
+  - Runs in the output directory, so every URI is a bare file name.
+  - **`-avoid_negative_ts disabled`:** keeps the B-frame delay and the AAC priming as edit lists, so audio and video start together (see Problems found).
+  - Returns the files (playlist last), the segments, the RFC 6381 `codecs` from ffprobe (`avc1.64001f`, `mp4a.40.2`), and the average and peak bitrate measured on the segments.
+- **`runTool`** (`src/lib/ffmpeg/run-tool.ts`): one child-process runner for FFmpeg and ffprobe (abort signal, stall watchdog, working directory), shared by the transcoder and the packager.
+- **`TranscoderPort`:**
+  - new: `captureFrame` (one PNG at a time) and `captureFrames` (one every N s by `select` on time, at a width)
+  - removed: `measureBitrate` (bitrates now come from the segments)
+- **`ImageProcessor`** (sharp): `frameStats` (mean and stdev of luma), `toJpeg` (no upscale, mozjpeg), `tile` (a sheet with only the rows it needs).
+- **The FFmpeg readiness check** also requires the `hls` and `mp4` muxers and the `select` filter.
+
+**Domain** (`src/module/asset/domain/`, no framework imports)
+- **`hls.ts`:**
+  - `buildMasterPlaylist`: version 7, independent segments, the audio group, variants by peak bandwidth (video + audio peak; averages likewise), `CODECS`, `RESOLUTION`, `FRAME-RATE`; **refuses an absolute URI**
+  - `playlistUris` and `isRelativeUri`
+- **`thumbnails.ts`:** tile positions, sheet count, even tile height, and the WebVTT (`HH:MM:SS.mmm`, cues back to back, the last ending at the duration, `sheet_000.jpg#xywh=…`).
+- **`poster.ts`:** candidate times (10/20/30/5 %, at least 1 s, never past the end, no repeats) and the black/flat test.
+- **`video-ready.ts`:** the ready event's `data`.
+- **Events:** `AssetStatusChanged` carries optional `data`, and the outbox payload includes it.
+- **Output kinds:** `thumbnail_strip` is renamed `thumbnail_sheet`, and `thumbnail_vtt` is added (migration `20261205120000_thumbnail_output_kinds`: `RENAME VALUE` + `ADD VALUE`, safe on a non-empty table).
+- **Object keys:** `renditionVideo` and `audioTrack` are removed; the audio is HLS under `v{n}/audio/`.
+
+**Video pipeline** (`src/module/asset/application/processing/video/`)
+- **`RunVideoTask`:**
+  1. encode to the workspace
+  2. package as HLS there, delete the MP4
+  3. upload the media files 4 at a time, then the playlist
+
+  The task's result now holds the codecs, the bitrates measured on the segments, the segment count and the frame rate.
+- **The finalize job's steps,** each checkpointed, with its outputs committed with its checkpoint:
+  - `renditions_recorded`
+  - **`master_playlist`:** the master, plus `hls_master`, `hls_rendition` (one per rendition, with its facts) and `audio` outputs
+  - **`poster`:**
+    - from the top rendition: the init plus the one segment holding each candidate, one frame, the luma test
+    - `poster.jpg`, kind `poster` with `atSeconds`
+  - **`thumbnails`:** from the lowest rendition (init + all segments), the sheets and `thumbnails.vtt`; skipped when `THUMBNAILS_ENABLED=false`
+  - `finalizing`: `ready`, with the event's `data`
+- **The finalize job gets the same duration-based timeout as the children.**
+
+**Pipeline switches** (`PipelineSettings`)
+- **`PIPELINE_{VIDEO,DOCUMENT,IMAGE,FILE}_ENABLED`**: video off, the others on.
+- **`ProcessingPipelines.registry()`** registers only the switched-on pipelines; the hard-coded production list is gone.
+- **The consumer skips a queue all of whose pipelines are off,** and logs it.
+- **A job of a switched-off pipeline that reaches a worker** goes back to the queue without using an attempt (`JobDeferral`, every `PIPELINE_DISABLED_RECHECK`).
+- **A pipeline name that doesn't exist** fails with `PipelineNotAvailableError`.
+
+**Config:**
+- **New:**
+  - `PIPELINE_*_ENABLED`, `PIPELINE_DISABLED_RECHECK`
+  - `POSTER_MAX_WIDTH`, `POSTER_QUALITY`, `POSTER_BLACK_LUMA_MAX`, `POSTER_FLAT_STDEV_MAX`
+  - `THUMBNAILS_ENABLED`, `THUMBNAIL_INTERVAL`, `THUMBNAIL_WIDTH`, `THUMBNAIL_COLUMNS`, `THUMBNAIL_ROWS`, `THUMBNAIL_QUALITY`
+- **Updated:** `.env.example`.
+
+**Tests and tooling**
+- **devDependencies:** `hls.js` 1.7.4 and `playwright-core` 1.65.2. The browser is a branded Chrome or Edge: `PLAYBACK_BROWSER_CHANNEL`; CI uses the runner's Chrome.
+- **The worker-process harness:** `hang-on-rendition` no longer overrides the pipelines; the spawner passes `PIPELINE_VIDEO_ENABLED=true`.
+
+### Decisions recorded
+- [ADR 021](docs/adr/021-hls-packaging-and-thumbnails.md):
+  - packaging (encode then segment, the port, upload order, A/V sync)
+  - the object layout and output kinds
+  - the master playlist and bitrate measurement
+  - poster, thumbnail strip, room for encryption
+  - finalize and the ready event
+  - the pipeline switches and the rollout
+- [ADR 020](docs/adr/020-video-transcoding.md) amended in place: bitrates and the no-MP4 storage now follow ADR 021.
+- [docs/processing.md](docs/processing.md): the video pipeline's steps and outputs, **switching a pipeline off**, the new config, the stricter FFmpeg check.
+- Also updated:
+  - plan Task 10
+  - README §5.2 (the video steps), §11 (the audio HLS and thumbnail keys; no MP4s) and §12 (a finalize crash; a switched-off pipeline)
+  - CLAUDE.md (the switches, the playback browser)
+  - CI (`PLAYBACK_BROWSER_CHANNEL=chrome`, a Chrome check)
+
+### Verification
+- `npm test`: **577 of 577** pass. New:
+  - **master playlist:** the audio group, order, bandwidth sums, no audio, refusing absolute URIs
+  - **URI extraction and relativity**
+  - **media playlist parsing**
+  - **`segmentBitrates`:** average, peak, a short tail, a single segment, peak ≥ average
+  - **`codecString`** for High/Main/Constrained Baseline and LC/HE-AAC
+  - **thumbnail layout and WebVTT:** sheet change after 100, hours
+  - **poster candidates and the black/flat test**
+  - **ready data**
+  - **config:** switches, defaults, bounds
+- `npm run test:int`: **220 of 220** pass, including **15 video tests** on generated clips with real FFmpeg 9.1, MinIO and BullMQ:
+  - **1080p with audio:**
+    - `ready` after `validation → … → master_playlist → poster → thumbnails → finalizing`
+    - outputs: 1 master, 4 renditions, audio, poster, 1 sheet, the VTT
+    - the master's audio group and per-variant attributes (`avc1.64…,mp4a.40.2`, 25.000 fps, peak ≥ average), lowest first
+    - **every URI in the master, the 5 media playlists and the WebVTT is relative**; VOD with `#EXT-X-ENDLIST`
+    - keyframes at 0/2/4 s in the stored segments
+    - **storage holds only HLS, the poster and the thumbnails (no `.mp4` but `init.mp4`), and the workspace is empty**
+    - **one ready event**, exactly the agreed fields, **with no URL or key**
+  - **a 20 s clip whose first 3 s are black:**
+    - segments of **6, 6, 6 and 2 s** in every rendition and the audio, the same boundaries in every rendition
+    - **the poster comes from 4 s (20 %)**, a 1280 × 720 JPEG that isn't black
+  - **125 s at 5 fps:**
+    - **13 thumbnails** on one 1600 × 180 sheet
+    - cues back to back from 0 to 125 s
+    - every `#xywh` matches its tile and lies inside the sheet
+  - **no audio:** the exact master (no `EXT-X-MEDIA`, no `AUDIO=`, video-only `CODECS`), no audio playlist, `hasAudio: false`
+  - **finalize crash:** writing `thumbnails.vtt` fails once, then the finalize job's second attempt
+    - one row per output (5, all different keys)
+    - **one `asset.processing.completed`**
+  - **playback:** hls.js in headless Edge (Chrome in CI) plays the master **from MinIO through a local static proxy**
+    - levels 640×360 / 854×480 / 1280×720 and one audio track
+    - **a forced switch up to 720p and back down to 360p**, each switched and buffered
+    - `currentTime` past 3 s, no fatal error
+    - **video and audio both buffered from 0** (in sync)
+  - **Task 9's cases** now run through to `ready`: 60 fps → 30, rotation, HDR, limits, disk admission, a killed 480p (alone retried; finalize after the last child)
+  - **job-queue wiring:** by default the worker consumes the document and image queues and **not video**, and logs why
+- `npm run test:storage`: 34 of 34 pass.
+- Lint (0 warnings), Prettier, `tsc` and build are clean. `docs/openapi.json` is regenerated: the output-kind enum lists `thumbnail_sheet` and `thumbnail_vtt` in place of `thumbnail_strip`. The migration applies, with no drift.
+- **The pinned worker FFmpeg image** (`mwader/static-ffmpeg:9.1`) has the `hls` and `mp4` muxers and the `select` filter (checked directly).
+- **No intermediates in storage:** the dev and test buckets (originals and outputs) were checked and are empty; Task 9 never ran video outside tests.
+
+### Problems found and fixed during the phase
+- **Lip sync:** with FFmpeg's default, the packaged video started **80 ms after the audio** in hls.js.
+  - Cause: the B-frame delay was shifted into the timeline, while the AAC priming wasn't trimmed. Audio and video are packaged separately, so the shifts differed.
+  - Fix: `-avoid_negative_ts disabled`. Both become edit-list offsets and start at 0. Measured in Edge before and after; the playback test now asserts it.
+- **Keyframe test:** the stored segments, probed as init plus segments, showed keyframes at 0.08/2.08/4.08 s. This was the same bug; they are at 0/2/4 after the fix.
+
+### Rollout (video)
+1. **Now:** `PIPELINE_VIDEO_ENABLED=false`, the default, in production. Video uploads are accepted and wait `queued`; no attempt is used.
+2. **Next, the team's step:** a **test environment** with `PIPELINE_VIDEO_ENABLED=true` runs **real sample lectures** against the **dev R2 bucket**. It was not run here: it needs that environment's R2 credentials.
+   - Check: long lectures (1–3 h), a phone recording, a screen recording at a low frame rate, a file with no audio.
+   - Confirm: posters look right, thumbnails line up with the timeline, playback in Safari (native HLS) and hls.js, and worker disk and time per hour of video.
+3. **Production:** enable **only after Task 12** (delivery tokens and the edge verifier), after a **manual end-to-end playback check** through the real path: Main signs the token, the edge verifies it, the CDN serves the relative URIs.
+
+### Known gaps
+- **The live run against R2 with real lectures** is pending (Rollout step 2).
+- **The finalize job has no disk admission.** It needs at most the lowest rendition plus two segments, about 2.2 GB for 6 h at 360p's cap, inside the 5 GiB headroom.
+- **Thumbnails of a long video decode the whole lowest rendition** (fast at 360p, but it scales with the duration).
+- **Bitrates include the fMP4 overhead,** which is what a player downloads, so `BANDWIDTH` runs a few percent above the encoder's maxrate.
+- **A stored segment is re-uploaded if its rendition job is retried.** Nothing is served before `ready`, and the immutable cache headers matter only after it.
+- **Safari's native HLS was not tested here** (Windows). It is part of the Rollout step 2 check.
+- **The integration suite takes longer:** the video file alone is about 110 s.
+
+### Open questions for Phase 11 (outbox and webhooks to Main)
+The plan already fixes HMAC-SHA256 over `timestamp + "." + rawBody` with a key id, the envelope, about 24 h of retries then `dead`, an admin replay, and one in-flight event per asset. Still open:
+1. **Main's endpoint and secrets:**
+   - one webhook URL per environment for every event type?
+   - the header names (e.g. `X-Streaming-Signature`, `X-Streaming-Timestamp`, `X-Streaming-Key-Id`)
+   - the timestamp tolerance Main enforces (e.g. 5 min)
+   - how the shared secret is handed over and rotated (current + previous key id, as for service tokens)
+2. **Responses:** is any 2xx success? Should some codes (e.g. 400, 410) mark the event `dead` at once instead of retrying for 24 h?
+3. **A dead event and ordering:** while one of an asset's events is `dead`, do its later events wait until it is replayed, or go out (Main ignores stale `assetVersion`s anyway)? I'd let them go out and alert on the dead one.
+4. **Payload:** each event carries only its change (status, `errorCode`, and `data` for `ready`) and Main fetches the full asset when it needs it. Or a full asset snapshot in every event?
+5. **Coarse progress milestones:** none for now (stage changes only), or e.g. a `processing` event at 25/50/75 % of transcoding?
+6. **Dispatcher:** a polling loop in the worker (`FOR UPDATE SKIP LOCKED`, every 1–2 s), or the `webhooks` BullMQ queue? I'd poll: the outbox is the source of truth, and there's no second copy to reconcile.
+7. **Replay endpoint:** `POST /internal/v1/admin/events/replay` by time range or asset, with the normal service token or a separate admin scope? And how long published events are kept (e.g. 30 days)?
+
+---
+
+## Phase 11 — Outbox and webhooks to Main
+
+**Completed:** 2026-12-05 · **Plan task:** 11 · **Milestone:** M4 (Main integration): Main is told about every published status change
+
+### Answers that shaped this phase
+- **Endpoint and secrets:**
+  - one webhook URL per environment, for every event type
+  - headers `X-Streaming-Signature: v1=<hex HMAC-SHA256 of "${timestamp}.${rawBody}">`, `X-Streaming-Timestamp` (unix seconds), `X-Streaming-Key-Id`, `X-Streaming-Event-Id`, `X-Streaming-Event-Type`, `X-Correlation-Id`
+  - 5 min allowed drift; **every attempt re-signed** with a fresh timestamp, same `eventId`
+  - Streaming signs with one current key; Main accepts current + previous. Rotation: Main adds the new key → Streaming switches → Main removes the old one after 24 h. Secrets ≥ 32 random bytes, never in git.
+- **Responses:** any 2xx delivered; 400/410/422 dead at once; everything else retried (401/403/404 too, with an alert on a run of them); `Retry-After` honoured on 429/503; 10 s timeout; no redirects.
+- **Ordering:** **none per asset**, no per-asset blocking. Creation order, best effort; Main ignores events whose `assetVersion` isn't newer. A dead event never blocks later ones.
+- **Payload:** envelope `eventId`, `eventType`, `schemaVersion`, `occurredAt`, `assetId`, `assetVersion`; `data` = `status`, `assetType`, plus `errorCode`/`errorMessage` (failed) or the Task 10 ready data (completed). No snapshot, keys or URLs.
+- **Event types:** the six of the contract. **`asset.processing.progress` removed**: Main polls `GET /assets/{id}` for progress.
+- **Dispatcher:** a polling loop in the worker; claim 50 in a short transaction (`FOR UPDATE SKIP LOCKED`, lease 60 s), commit, then send with concurrency 10; poll every 1 s with work, 2–5 s idle; retries 10 s, 30 s, 1 min, 5 min, 15 min, 30 min, then hourly, with jitter, up to 24 h, then dead. **The unused `webhooks` BullMQ queue removed** from the code comments and docs.
+- **Replay:** `POST /internal/v1/admin/events/replay` by asset or time range, optional `eventType`, `status` (dead by default), `dryRun`, at most 10,000 per call; same `eventId`, fresh retry budget.
+- **Auth:** the same service token, with a `scope` claim: `streaming:internal` for every route, `streaming:admin` for `/admin` routes and the admin retry route.
+- **Retention (config):** sent 30 days, dead 90 days; the purge comes in Task 14.
+
+### Delivered
+- **Outbox writes (asset module):**
+  - only the six published types are written; `queued` and `deleting` still increment `version`, with no event (`STATUS_EVENT_TYPES`)
+  - the stored payload is exactly the webhook's `data` (`eventData()`): `status`, `assetType`, `errorCode` + `errorMessage` on failure (a fixed sentence per code, `failure-messages.ts`), the ready facts at the top level on completion
+  - each row records the request's correlation id; `nextAttemptAt` and `deliveryStartedAt` start at `occurredAt`
+- **Migration `20261205130000_webhook_delivery`** (hand-written, works on a non-empty table):
+  - status `published` → `sent`, `published_at` → `sent_at` (renamed, not recreated)
+  - new columns `correlation_id`, `delivery_started_at` (filled from `created_at`, then NOT NULL), `leased_until`, `lease_owner`, `dead_at`, `last_status_code`; index on `occurred_at`
+  - existing `asset.queued`/`asset.deleting` rows deleted; existing payloads reshaped to the new `data`
+- **`EventPublisher` port** (src/common/events) and its adapter, **`HttpWebhookPublisher`** (src/lib/webhooks, `WebhooksModule`, global, worker only):
+  - signs every attempt (`webhook-signature.ts`, with `verifyWebhookSignature` as Main's reference)
+  - classifies responses and parses `Retry-After` (seconds or HTTP date) (`webhook-response.ts`)
+  - `fetch` with `redirect: 'manual'`, the caller's `AbortSignal` plus the timeout, body never read
+  - disabled without `WEBHOOK_URL`
+- **Outbox module** (src/module/outbox):
+  - domain: `OutboxEvent`, `webhookEnvelope()`, the retry policy (`retryDelayMs`, `afterFailure`), `ReplayTooLargeError`
+  - application: `OutboxStore` port, `OutboxSettings`, **`DeliverOutboxBatch`** (claim → send with bounded concurrency → record; a request starts only while it fits in the lease; shutdown releases unanswered events without an attempt; alerts), **`ReplayEvents`**
+  - infrastructure: `PrismaOutboxStore` (the claim and replay as single SQL statements; every result write conditional on still owning the lease), settings from env
+  - interfaces: **`OutboxDispatcher`** (the polling loop, worker) and **`AdminEventsController`** (api)
+  - modules: `OutboxModule` (shared), `OutboxJobsModule` (WorkerModule), `OutboxHttpModule` (ApiModule)
+- **Scopes:**
+  - `ServicePrincipal.scopes` from the token's `scope` claim
+  - `ServiceScopeGuard` (global, in `ServiceScopeModule`, imported after `AuthenticationModule` so it runs second): `streaming:internal` by default, `streaming:admin` on `/admin` paths and `@RequireScope(SERVICE_SCOPES.admin)` routes; otherwise 403 `INSUFFICIENT_SCOPE` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"`
+  - the planned `POST /assets/{id}/retry` requires `streaming:admin`
+  - `npm run token:dev -- --admin`; test tokens carry `streaming:internal` by default
+- **Config:** `WEBHOOK_URL`, `WEBHOOK_SIGNING_KEY_ID`, `WEBHOOK_SIGNING_SECRET` (required together; secret ≥ 43 base64 characters), `WEBHOOK_DISPATCHER_ENABLED`, `WEBHOOK_REQUEST_TIMEOUT`, `WEBHOOK_BATCH_SIZE`, `WEBHOOK_CONCURRENCY`, `WEBHOOK_LEASE` (≥ 2 × timeout), `WEBHOOK_POLL_*`, `WEBHOOK_RETRY_SCHEDULE` (a duration list), `WEBHOOK_RETRY_JITTER`, `WEBHOOK_RETRY_WINDOW`, `WEBHOOK_MISCONFIGURED_ALERT_AFTER`, `WEBHOOK_REPLAY_MAX_EVENTS`, `OUTBOX_SENT_RETENTION`, `OUTBOX_DEAD_RETENTION`
+- **API contract:** `replayEvents` added; every operation documents `403`; the bearer scheme describes the scopes. `docs/openapi.json` regenerated (additive).
+- **Docs:** ADR 022 (new), ADR 009 and 018 amended; **docs/webhooks.md** (for Main: verify, apply, status codes, replay, rotation); docs/service-auth.md (scopes); README §7.2 (no per-asset ordering, no progress event, the headers and retry rules) and the queue list; plan Task 11 and the queue line; CLAUDE.md; .env.example
+
+### Decisions recorded
+- ADR 022: endpoint and signing, response handling, **no per-asset ordering**, the payload and six event types, the outbox as the queue (no `webhooks` queue), the dispatcher's claim/lease/send, replay, scopes, retention.
+- Choices made within the answers:
+  - **`errorMessage` is a fixed sentence per `errorCode`**, never an exception message (which can name paths or hosts).
+  - **Lease times use the database clock** (`now()` in the claim), so instances with skewed clocks never see a lease differently. Retry times use the worker's clock; skew only shifts them.
+  - **A request starts only while it fits in the lease** (timeout × 1.25 left); otherwise the event is released. Only a result write delayed past the lease can cause a second send, which Main dedupes.
+  - **No attempt starts past the window:** if the next delay (or `Retry-After`) lands after `deliveryStartedAt + 24 h`, the event is dead now.
+  - **Replay touches only `sent`/`dead` events** (`status`: `dead`, `sent`, `any`), never pending ones, so it can't disturb a send in flight. `assetId` and a time range may be combined; `from`/`to` go together.
+  - **A custom scope guard, not `@nestjs/authorization`:** one claim per route doesn't need policies on every handler. An admin-only token can't call internal routes.
+  - **The int-test environment sets `WEBHOOK_DISPATCHER_ENABLED=false`,** so no test ever sends to a `WEBHOOK_URL` from a developer's `.env`.
+
+### Verification
+- `npm test`: **733 of 733** pass. New:
+  - **retry policy:** the schedule (the last delay repeats), jitter bounds, `Retry-After` as a minimum, dead past the 24 h window (exactly at the edge still retries)
+  - **signature:** the HMAC over `timestamp.body` with a fixed vector; verification accepts the previous key and drift up to 5 min, rejects unknown keys, stale or future timestamps, a changed body, the wrong key, inherited property names as key ids
+  - **response classes:** 2xx delivered; 400/410/422 rejected; 401/403/404 retried and flagged; redirects, 429, 5xx retried; `Retry-After` only on 429/503, in seconds or as an HTTP date
+  - **the HTTP publisher against a local server:** the envelope and every header, a valid signature, a fresh timestamp per attempt, no redirect followed, timeout, connection refused, abort on shutdown
+  - **`DeliverOutboxBatch`:** claim with the lease, bounded concurrency, sent/retry/dead records, the misconfiguration alert once per run, release when the lease is too short, release without an attempt on shutdown, a publisher that throws (a failed attempt), a failed result write
+  - **replay:** dry run (even above the maximum), the limit, `REPLAY_TOO_LARGE`; the request schema (filters, ranges, defaults, unknown fields, no `asset.queued` or `progress` type)
+  - **scopes:** `requiredScopes` (admin paths, declared scopes), `parseScopeClaim`, the guard (403 + `WWW-Authenticate`, fail closed, public routes), the provider reading the claim
+  - **domain:** `eventData` (failure message, unknown codes, ready facts at the top level), no events for queued/deleting
+  - **config:** defaults, the duration list, required key id + secret with a URL, lease ≥ 2 × timeout, idle min ≤ max, bounds
+- `npm run test:int`: **244 of 244** pass, including **16 new webhook tests** (test/webhooks.int-spec.ts) against PostgreSQL and a fake Main over real HTTP that verifies every signature as Main must:
+  - **every event delivered**, signed, with the exact envelope; `X-Correlation-Id` is the request's id, or the event id for a worker step
+  - **Main down** (connection refused): events wait, retry, and each arrives **exactly once** after Main is back
+  - **a retry is re-signed:** later timestamp, different valid signature, same `eventId` and body
+  - **400, 410, 422:** dead after one attempt, with an `ALERT`
+  - **500, 401 and a timeout** (Main answering after 2 s against a 1 s limit): pending, `attempts` 1, the next attempt scheduled
+  - **a run of 404s:** one misconfiguration `ALERT`
+  - **`Retry-After: 2`** on a 429: the second attempt ≥ 1.9 s later, though the schedule says 300 ms
+  - **a dead `asset.uploaded`** doesn't hold back the same asset's later events
+  - **two dispatchers** (different owners), 24 events, small batches: never two requests for one event at once, each delivered once
+  - **a crashed claim:** live lease → nothing claimed; after it expires another dispatcher sends each event once; the dead worker's late write is refused
+  - **replay through the API:** dry run counts and changes nothing; a real replay resets the event (attempts 0) and it is resent with the **same `eventId` and body**; over the maximum → 422 `REPLAY_TOO_LARGE`, nothing changed; a token without `streaming:admin` → 403, nothing changed
+  - **key rotation:** Main adds the new key, Streaming switches, the new key verifies; Main drops the old key, the new one still verifies, and an event signed with the old one gets 401 and is kept for retry
+  - **8 new service-auth tests:** internal routes refuse tokens without `streaming:internal` (no claim, another scope, admin only); `/admin` refuses an internal-only token; admin tokens pass; the retry route needs admin (then reaches its 501); **no token is still 401, not 403**; health stays public
+  - the existing suites updated: no `asset.queued` events, the flat ready payload
+- `npm run test:storage`: 34 of 34 pass.
+- `npm run lint` (no warnings), Prettier, `tsc`, `npm run build` clean. `npm run openapi:check` up to date. `prisma migrate diff`: no drift.
+
+### Problems found and fixed during the phase
+- **The scope guard ran before authentication,** so every request got 403, a missing token included. Nest runs global guards in module scan order, and `ServiceAuthModule` is scanned before the `AuthenticationModule` it imports. Fixed by moving the guard into `ServiceScopeModule`, imported after `AuthenticationModule`; a test checks a missing token is 401.
+- **A stopped dispatcher kept its aborted signal,** so a later `pollOnce()` released every event unsent. It now gets a fresh `AbortController` after `stop()`.
+- **Existing tests expected `asset.queued` events** (by name and by count) and the nested ready payload; updated.
+
+### Known gaps
+- **Main's tokens must carry `scope` from this release on.** Without it every call gets 403. Main's change has to ship together with this one (Main's side, below).
+- **Alerts are log lines** (`ALERT webhook …`); outbox lag and dead-event metrics come in Task 15.
+- **The retention purge isn't wired yet** (Task 14); sent and dead rows accumulate until then.
+- **An outbox row is deleted with its asset** (cascade). Task 13 must keep the asset row until `asset.deleted` has been sent.
+- **A new event can wait up to the idle poll (2–5 s)** before it is sent; the writer doesn't wake the dispatcher.
+- **`WEBHOOK_URL` may be http.** Production must use https; it isn't enforced.
+- **Replaying a `sent` event is a no-op on Main** while Main still has its `eventId` (by design). To make Main re-apply it, Main drops its dedupe record first.
+- **Tested against a fake Main only;** the .NET receiver needs its own test against these rules.
+- `POST /assets/{id}/retry` now requires `streaming:admin` but still answers 501 (planned).
+
+### Open questions for Phase 12 (delivery tokens and edge verifier)
+The plan fixes HMAC-signed tokens in the URL path (`/{scope}/{assetId}/{token}/{path}`), keys rotated by `kid` with current + previous accepted, Main signing locally, a Cloudflare Worker as the default verifier with the token kept out of the cache key, and the playback/download session endpoints only as fallbacks. Still open:
+1. **Token format:** a minimal custom one (`base64url(claims).base64url(HMAC-SHA256)`) or a JWT (HS256)? Claim names (`aid`, `scp`, `exp`, `kid`, optional `sub`), and should `sub` (the user) be in it at all, given it ends up in CDN logs?
+2. **Keys:** one delivery signing key per environment shared by Main, Streaming and the edge, separate from the webhook secret? How is it handed to the Worker (Worker secret) and rotated (same 3 steps as webhooks)?
+3. **Lifetime:** the default for `play` (video duration + buffer, capped at e.g. 6 h?) and for `download` (e.g. 1 h)? Clock skew allowed at the edge?
+4. **What each scope may fetch:** `play` = the HLS files, poster and thumbnails of a ready video; `download` = the published file of a document/file/image (and images' variants)? Anything else 403.
+5. **Downloads:** the `Content-Disposition` filename: the user's original `fileName` (needs to be in the token or looked up), or `{assetId}.{ext}`?
+6. **Edge origin and cache:** the Worker reads R2 through a binding (no public bucket) and caches with the Cache API, keyed by the path without the token? Cache TTLs for segments vs playlists, and is a purge on deletion needed (Task 13), or is the TTL enough?
+7. **Delivery host and CORS:** one delivery hostname per environment (e.g. `media.<domain>`)? Which origins may fetch (hls.js on the LMS domain needs CORS)?
+8. **Where the Worker lives and how it's tested:** in this repo (e.g. `edge/cloudflare-worker/`) with its own build, tested in CI with Miniflare/workerd (the "second viewer from cache" check), plus a manual check on a real Cloudflare zone?
+9. **Fallback endpoints:** build `POST /internal/v1/playback-sessions` and `download-sessions` now (same signer, returning the URL), or leave them planned until Main needs them?
+10. **Revocation:** rely on short lifetimes only, or a deny list at the edge (e.g. KV by asset or user) for takedowns?
+
+---
+
+## Phase 12 — Delivery tokens and edge verifier
+
+**Completed:** 2026-12-05 · **Plan task:** 12 · **Milestone:** M4 (Integrated) complete: playback, viewing and downloads are token-checked at the edge and cached, without Streaming on the path
+
+### Answers that shaped this phase
+- **URL scheme (changes the plan):**
+  - play `/play/{assetId}/v{profileVersion}/{token}/{path}` (e.g. `master.m3u8`); the edge reads `outputs/{assetId}/v{pv}/{path}`
+  - view `/view/{assetId}/{token}/{path}` (images, image variants, a video's poster)
+  - download `/download/{assetId}/{token}/{displayFileName}`
+  - cache key = the path without the token (keeps `v{pv}`); the download name is never in the cache key or the storage lookup
+- **Token v1:** `v1.{base64url(JSON claims)}.{base64url(HMAC-SHA256 over "v1." + claimsPart)}`; claims `aid`, `scp` (play | view | download), `pv` (required for play), `exp`, `kid`, optional `sid`; **no user id**; shared test vectors (keys, claims, tokens, expired, wrong scope, wrong asset, tampered) for Streaming, the Worker and Main.
+- **Keys:** one delivery key set per environment, separate from the webhook secret and the service-token keys. Main and Streaming sign with one current `kid`; the edge verifies with current + previous (a Worker secret, JSON `kid → secret`). Rotation: edge → signers → remove the old key after 24 h.
+- **Lifetimes (config):** play = duration + 1 h (min 1 h, max 6 h), view 24 h, download 1 h; edge skew 60 s.
+- **Scopes:** play = playlists, segments and the thumbnail strip under the version folder; view = an image, its variants, a video's poster (inline); download = the delivered file of a document, generic file or image (attachment). The token's `aid` and `pv` must match the path; anything else 403.
+- **Download name:** Main appends the original name as the last segment; the edge uses it only for `Content-Disposition` (sanitized, RFC 6266 with UTF-8 `filename*`). Per-request headers are added after the cache lookup, never cached.
+- **Origin and cache:** R2 binding (private bucket), Cache API, 1-year edge TTL, `Cache-Control: private` with a modest max-age to the browser; no purge on deletion; HEAD and Range.
+- **Host and CORS:** one delivery hostname per environment on a custom domain; CORS from configured LMS origins (GET, HEAD, OPTIONS; Range; Content-Length and Content-Range exposed; no credentials), added after the cache lookup.
+- **Worker:** `edge/cloudflare-worker/`, its own package and build; CI tests with Cloudflare's Vitest integration; a documented manual staging check and manual `wrangler deploy`.
+- **Fallback endpoints, built now:** `playback-sessions`, `download-sessions` and a view equivalent, internal scope, ready assets only, the same signer, the full URL and expiry.
+- **Revocation:** short lifetimes plus a deny list by asset id at the edge (Workers KV, ~60 s in-memory per Worker), written through an `EdgeDenyList` port (Cloudflare KV + no-op) by `POST /internal/v1/admin/assets/{id}/block` (admin scope) and, in Task 13, on deletion. Entries expire after 24 h. No user-level revocation.
+
+### Delivered
+- **Token v1** (ADR 023 §1):
+  - the reference implementation, `src/lib/delivery/delivery-token.ts` (sign, verify in the spec's order with a reason per failure)
+  - **the shared vectors**, docs/delivery-token-vectors.json, generated by `npm run delivery:vectors` (scripts/delivery/): 3 signing cases, 23 verification cases (every failure reason, rotation, skew edges, a 24 h limit, claims in another order with an unknown claim), 21 path cases
+  - the verifier also refuses tokens expiring more than 24 h ahead, so no token outlives a deny-list entry
+- **`DeliveryTokenSigner` port** (src/common/delivery) and `HmacDeliveryTokenSigner` (`DeliveryTokensModule`, global, api)
+- **The edge Worker**, `edge/cloudflare-worker/` (its own package, lock file, `tsconfig`, `wrangler.jsonc` with staging and production sections):
+  - `token.ts` (Web Crypto, constant-time verify), `routes.ts` (paths → keys, cache keys; anything else 404), `deny-list.ts` (KV with a per-instance memory, fail open), `headers.ts` (CORS, RFC 6266 `Content-Disposition`), `index.ts` (route → token → deny list → cache → R2 → per-request headers)
+  - edge cache `public, max-age=31536000, immutable`; browser `private, max-age=600`; `X-Edge-Cache: HIT|MISS|BYPASS`; `X-Content-Type-Options: nosniff`
+  - HEAD from the cache or `R2.head`; Range straight from R2 (206, 416); `If-None-Match` → 304; objects over 500 MiB served, not cached
+  - `view` of the delivered file only when it is an image (no inline documents)
+  - misconfigured keys → 500 (fail closed)
+- **One fixed key for the delivered file:** `outputs/{assetId}/file` for documents, generic files and images (`ObjectKeys.deliveredFile`; `documentFile` and `safeFileName` removed). `npm run storage:relocate` moves files published before (dry run; `--apply`).
+- **Ready data for documents, files and images:** `contentType`, `sizeBytes`; images also `width`, `height`, `variants` (`name`, `width`, `height`), so Main can build view URLs and the download name. Image variant outputs record their `name`.
+- **Delivery module** (src/module/delivery):
+  - domain: URL building, play lifetime, errors (`ASSET_NOT_READY` 409, `NOT_DELIVERABLE` 422, `DELIVERY_NOT_CONFIGURED` 503, `EDGE_DENY_LIST_NOT_CONFIGURED` 503)
+  - application: `CreateDeliverySession` (playback, view, download), `BlockAsset`, `DeliverySettings`
+  - interfaces: `DeliverySessionsController` (`POST /internal/v1/playback-sessions`, `/view-sessions`, `/download-sessions`) and `AdminAssetsController` (`POST /internal/v1/admin/assets/{assetId}/block`, `streaming:admin`)
+- **`EdgeDenyList` port** (src/common/edge) with the Cloudflare KV adapter (REST API, multipart value, `expiration_ttl`) and the no-op adapter (`EdgeDenyListModule`, global, api)
+- 503 domain errors now render with their code and message (an operational state, not a bug); other 5xx stay hidden.
+- **Config:** `DELIVERY_BASE_URL`, `DELIVERY_SIGNING_KEY_ID`, `DELIVERY_SIGNING_SECRET` (all three or none), `DELIVERY_PLAY_TTL_EXTRA/_MIN/_MAX`, `DELIVERY_VIEW_TTL`, `DELIVERY_DOWNLOAD_TTL` (each ≤ 24 h), `EDGE_DENY_LIST` (`none` | `cloudflare-kv`), `CLOUDFLARE_KV_NAMESPACE_ID`, `CLOUDFLARE_KV_API_TOKEN`, `EDGE_DENY_LIST_TTL` (≥ the longest token lifetime)
+- **CI:** a separate `edge` job (typecheck, tests, a `wrangler deploy --dry-run` bundle, telemetry off). The service's TypeScript, Vitest and Docker builds exclude `edge/`. The int env pins `EDGE_DENY_LIST=none`.
+- **Docs:** ADR 023 (new, with the normative token spec), ADR 012 and 019 amended; **docs/delivery.md** (URLs and signing for Main, the fallback endpoints, Worker setup, deploy, the staging check, key rotation, blocking); docs/webhooks.md (the new ready data); docs/processing.md (keys); README §5.3, §5.4, §7.1, §7.4, §11, §13; plan Task 12; CLAUDE.md; .env.example. `docs/openapi.json` regenerated (additive).
+
+### Decisions recorded
+- ADR 023: the token spec, URL scheme and key mapping, lifetimes, scopes, download names, origin and cache, host and CORS, the Worker and its tests, the fallback endpoints, the deny list, keys.
+- Choices made within the answers:
+  - **The delivered file has one fixed key** (`outputs/{assetId}/file`): the answers keep the name out of the storage lookup, so the old `file/{name}` and `images/original.{ext}` keys couldn't be found by the edge. An image is viewed at the path `file`.
+  - **`view` of `file` only serves images** (checked on the stored content type): a document is never shown inline on the media domain.
+  - **The edge refuses tokens expiring more than 24 h ahead** (`lifetime_too_long`), so the 24 h deny-list entry always outlives every token for the asset.
+  - **Range requests bypass the edge cache** and read only the range from R2; full reads are cached.
+  - **A KV outage fails open** (serves, logged); a token problem always fails closed.
+  - **Browser max-age 600 s** (`BROWSER_MAX_AGE_SECONDS`): short enough that a block reaches viewers within minutes.
+  - **The fallback endpoints answer 200** (they create nothing) and need no idempotency key; download names default to the uploaded name with the real type's extension.
+  - **The block endpoint answers 503 without a deny list**, never a silent no-op. Blocking again extends the entry. No unblock endpoint (delete the KV key).
+  - **The Worker's package uses Vitest 5**, which Cloudflare's plugin (`@cloudflare/vitest-plugin`, the renamed `vitest-pool-workers`) needs; the service stays on Vitest 4.1.
+  - **The handler takes the time as a parameter,** so tests move time without fake timers.
+
+### Verification
+- `npm test`: **805 of 805** pass. New:
+  - **token v1 against the shared vectors:** every signing case byte for byte, every verification case with its reason; the file is up to date with the generator; every failure reason covered; overlong tokens, `pv` ignored outside play, inherited property names as key ids
+  - **path cases tied to `ObjectKeys`:** each edge path reads the key the layout function builds
+  - **the signer:** round trip through the verifier, whole-second `exp`, `pv` only for play, disabled without a key
+  - **the Cloudflare KV adapter** against a local HTTP server: the URL (`asset:{id}`, `expiration_ttl`, never under 60 s), bearer token, multipart value; HTTP and API failures
+  - **lifetimes and URLs:** duration + 1 h within 1–6 h; the three URL shapes; download names percent-encoded
+  - **ready data:** a document's real type and size; an image's size and variants, smallest first; a name derived for older variant rows
+  - **schemas and config:** the download name check; delivery settings all-or-none; lifetimes ≤ 24 h; the deny-list TTL ≥ the longest lifetime; KV settings required together
+- `npm run test:edge` (the Worker, in workerd): **95 of 95** pass:
+  - all 23 verification vectors and 3 signing vectors, all 21 path cases
+  - a valid play token serves the master; **a second viewer's token gets `X-Edge-Cache: HIT`** (the token isn't in the cache key); the cached copy has the 1-year edge `Cache-Control` and no CORS or `Content-Disposition`
+  - **a 2-hour lecture's token (duration + 1 h) still serves a segment at 2 h 55 min, while a 5-minute token gets 403 `expired` at 10 min**
+  - **403** for expired, extended-expiry (`bad_signature`), corrupted, view-scope, other-asset, other-version, unknown-key and garbage tokens, **even when the object is cached**; the previous key accepted
+  - Range (206 with `Content-Range`, a suffix range, 416), HEAD cold and warm, 304 on `If-None-Match`
+  - CORS for allowed origins (and on a 403), none for others; preflight 204 / 403
+  - downloads as attachments with RFC 6266 names (ASCII fallback, UTF-8 `filename*`), **two names sharing one cache entry**; images and posters inline; **a PDF refused through view**; scopes not interchangeable
+  - **the deny list refuses a cached asset**; the per-instance memory; KV down → served
+  - 404 for unknown paths and missing objects, 405 for POST, large objects not cached, bad keys → 500
+- `npm run test:int`: **257 of 257** pass (the full run had 256; the OpenAPI contract test passed once `docs/openapi.json` was regenerated, see below), including:
+  - **12 delivery tests** through the api: play, view and download URLs whose tokens verify (claims, `sid`, `exp` = `expiresAt`); 3 h for a 2-hour video, 6 h cap; image variants; a poster; the download name with the real extension and a Main-given UTF-8 name; 404, 409 `ASSET_NOT_READY`, 422 `NOT_DELIVERABLE` (4 cases), 400, 503 `DELIVERY_NOT_CONFIGURED`; the block (24 h entry, the caller recorded), 403 without admin, 404, 503 `EDGE_DENY_LIST_NOT_CONFIGURED`
+  - **the relocation** on PostgreSQL and MinIO: a dry run lists and moves nothing; `--apply` moves a document and an image to `outputs/{id}/file`, updates their rows and deletes the old objects; a second run moves nothing
+  - the pipeline suites now expect `outputs/{id}/file`
+- `npm run test:storage`: 34 of 34 pass.
+- `npm run lint` (no warnings), Prettier, `tsc` (service and Worker), `npm run build`, `wrangler deploy --dry-run` (17.6 KiB) clean. `npm run openapi:check` up to date. `prisma migrate diff`: no drift (no schema change this phase).
+
+### Problems found and fixed during the phase
+- **`@cloudflare/vitest-pool-workers` is deprecated** (renamed `@cloudflare/vitest-plugin`) and every suite failed under Vitest 4.1 (`Cannot read properties of undefined (reading 'config')`). The renamed plugin runs on Vitest 5, which the Worker's own package now uses.
+- **The service's `tsconfig.json` had no include or exclude**, so `tsc` compiled the Worker against Node types; the unit config's `**/*.spec.ts` would have reached it too. Both exclude `edge/`, as does `.dockerignore`.
+- **The root `.gitignore` only ignores `/node_modules` at the root,** so the Worker has its own (`node_modules`, `.wrangler`, `.dev.vars`).
+- **The committed `docs/openapi.json` went stale** after a late schema change (a file-name check moved from a regex to a refine for the linter); the contract test caught it. Regenerated, and the field's description now states the rule, since a refine doesn't show in OpenAPI.
+- **Shell heredocs dropped backslashes** in two test inputs (a file name with `\`), which then passed for the wrong reason; rewritten with the editor.
+
+### Known gaps
+- **No run on a real Cloudflare zone yet.** The staging check in docs/delivery.md needs the account, the custom domain, the KV namespace and the R2 binding; `wrangler.jsonc` still has `REPLACE_*` values for staging and production.
+- **Video stays off in production** until that check passes (ADR 021 rollout).
+- **`npm run storage:relocate -- --apply` must run once per environment** before the edge serves documents and images published earlier.
+- **Edge caches keep deleted content** (no purge, as decided): it's served only with a valid token, which isn't issued for deleted assets, and the deny list covers the first 24 h.
+- **The deny list fails open** on a KV outage (logged). There is no unblock endpoint (delete the KV key).
+- **The session endpoints still sign tokens for a blocked asset** (the edge refuses them); Main must stop issuing too.
+- **The Worker has no logs or metrics pipeline yet** (Task 15: Logpush or Workers Analytics).
+- **Blocks on deletion** come with Task 13 (the worker doesn't import `EdgeDenyListModule` yet).
+
+### Open questions for Phase 13 (references, deletion and storage lifecycle)
+The plan fixes: `attach`/`detach` from Main; automatic deletion of unattached ready assets after N days; delete → `deleting` → a background job deletes by prefix in batches → `deleted` + event, idempotent `202`; refusing an attached asset without `force`; storage lifecycle rules as per-provider config. Still open:
+1. **References:** a flag (`attached`, as today) or a reference count? If Main can use one asset in several records (a copied course), `attach`/`detach` with Main's record id makes both idempotent and per record.
+2. **Garbage collection:** which assets, after how long? Unattached `ready` assets N days after they became ready (7?); also `failed` and `expired` ones? Measured from creation, readiness or the last detach? A dry-run mode, or a cap per run?
+3. **Deleting while processing:** cancel the running jobs and delete, refuse with 409 until processing ends, or let processing finish then delete?
+4. **Order of deletion:** block at the edge first (deny list), then delete objects (originals and outputs), then `deleted` + `asset.deleted`. Keep the asset row as a tombstone (so `GET` answers `deleted` and the outbox event survives the cascade), and for how long?
+5. **`force`:** who may use it: any internal token, or only `streaming:admin`?
+6. **Storage lifecycle rules:** abort incomplete multipart uploads after how many days (1? 7?)? Cold storage for originals (R2 Infrequent Access / S3 IA after N days), or keep them hot?
+7. **The test for "a never-attached asset is collected":** a short GC age in the test config, and the maintenance job run directly, as for the other jobs?
+
+---
+
+## Phase 13 — References, deletion and storage lifecycle
+
+**Completed:** 2026-12-05 · **Plan task:** 13 · **Milestone:** M5 (Production-ready), started
+
+### Answers that shaped this phase
+- **References:** an `asset_references (assetId, refType, refId)` table, unique on all three, instead of the `attached` flag. `attach`/`detach` idempotent per record; attached = at least one reference. Attach allowed in every state but `deleting`/`deleted` (409 `ASSET_DELETED`). `lastDetachedAt` recorded.
+- **GC (maintenance job, config):** unattached `ready`/`failed` assets where `max(readyAt or failedAt, lastDetachedAt)` is older than 7 days; `expired` assets tombstoned at once. Re-checked inside the transaction that moves the asset to `deleting`; a concurrent attach wins. Dry-run mode, **on by default for the first production week**. At most 500 per run.
+- **Deleting while processing: cancel, then delete.** Any state but `deleting`/`deleted` → `deleting`; never back. Jobs check the status between steps and stop; FFmpeg gets the abort. The delete job waits until no processing job is running (timeout, then proceeds). `pending_upload`: abort the multipart upload.
+- **Deletion order:** edge deny list → every object under the prefixes, in batches → child rows removed, `deleted`, `asset.deleted` (one transaction). Outbox rows don't cascade. Tombstone 90 days (≥ dead-event retention): `GET` says `deleted`, `DELETE` again the same 202; then purged (Task 14).
+- **`force`:** an attached asset needs `force=true` and `streaming:admin`; without force 409 `ASSET_ATTACHED`.
+- **Storage:** originals at `originals/{assetType}/{assetId}/source`. Lifecycle rules as per-provider config: abort multipart after 3 days; `originals/video/` to infrequent access after 30 days; retrieval fees on re-encode noted.
+
+### Delivered
+- **Migration `20261205140000_asset_references_and_deletion`** (hand-written; works on a non-empty table): `asset_references`; `assets.attached` dropped (any set flag kept as a `legacy` reference); `status_changed_at` (filled from `updated_at`, then NOT NULL) and `last_detached_at`; an index on `(status, status_changed_at)`; the outbox's foreign key to assets dropped.
+- **Domain:** the transitions above, plus `expired → deleting` (one deletion path, see Decisions); `statusChangedAt` set on every status change; `AssetReference`; `isCollectable` (the GC rule); `AssetDeletedError` (`ASSET_DELETED`, permanent, 409) and `AssetAttachedError` (`ASSET_ATTACHED`, 409); `ObjectKeys.original(type, id)` and `originalsPrefix(type, id)`; `UploadSession.original` (the key the upload landed on).
+- **Persistence:** `AssetRepository.lockById` (`SELECT … FOR UPDATE`), `findStatus`, `recordDetach`, `findCollectableIds`, `findIdsInStatus`; `AssetReferenceRepository`; `deleteByAsset` for outputs and jobs; `countRunningWork` (running jobs and video tasks).
+- **Use cases** (src/module/asset/application/lifecycle): `AttachAsset`, `DetachAsset`, `RequestAssetDeletion` (API), `DeleteAsset` (the job), `CollectUnattachedAssets` (GC, also re-drives assets left `deleting`).
+- **Cancellation:** `ProcessingCancellation` watches a job's asset every `PROCESSING_CANCEL_CHECK_INTERVAL` (10 s) and aborts its signal at `deleting`; the pipeline runner also checks before each step and in each commit; video tasks check at start. The job fails with `ASSET_DELETED` without touching the asset.
+- **Every step reads the original from its upload session**, so pre-Task-13 originals keep working.
+- **Maintenance consumer** (`MaintenanceJobConsumer`, worker): `asset.delete` and `assets.collect`; `ALERT` on a final failure. The worker now imports `EdgeDenyListModule`.
+- **API:** `POST /assets/{id}/attach` and `/detach` with `{ refType, refId }` → `{ assetId, attached, referenceCount }`; `DELETE /assets/{id}` (`?force=true` needs `streaming:admin`) → 202 `{ assetId, status }`; the asset view gains `referenceCount`. No longer "planned". `docs/openapi.json` regenerated.
+- **`npm run storage:relocate`** (was `outputs:relocate`): also moves originals of settled assets to `originals/{type}/{id}/source`.
+- **Config:** `PROCESSING_CANCEL_CHECK_INTERVAL`, `ASSET_GC_MIN_AGE`, `ASSET_GC_DRY_RUN` (default **true**), `ASSET_GC_MAX_PER_RUN`, `ASSET_DELETE_WAIT_FOR_JOBS`, `ASSET_DELETE_RECHECK`, `ASSET_TOMBSTONE_RETENTION` (≥ `OUTBOX_DEAD_RETENTION`).
+- **Docs:** ADR 024 (new); ADR 012 and 022 amended; **docs/storage-lifecycle.md** (R2 and S3 rules, the cost note, relocation); docs/job-queue.md (the maintenance queue); README §5.6, §6, §7.1, §11; plan Task 13; CLAUDE.md; .env.example.
+
+### Decisions recorded
+- ADR 024: references, GC, cancellation, deletion order, tombstones, `force`, the originals layout, lifecycle rules.
+- Choices made within the answers:
+  - **`expired → deleting` is allowed** (your list didn't name it), so GC's "tombstone expired assets at once" runs the same delete job as everything else; an expired asset just has nothing (or little) to delete.
+  - **One `statusChangedAt` column** serves as readyAt / failedAt for GC and as "deleting since" for the delete job's wait.
+  - **Attach and deletion lock the asset row** (`FOR UPDATE`), which makes "a concurrent attach wins" exact: whichever commits first decides, and the loser either skips the asset (GC) or gets 409 (attach).
+  - **Cancellation polls the asset's status** (10 s) rather than a message bus: no new infrastructure, and the delete job's wait covers the delay.
+  - **The delete job waits for running jobs and tasks** by deferring (no attempt used), so deletions never fail just because work is still stopping.
+  - **The upload session's key is the source of truth for the original**; relocation moves only settled assets, so nothing in flight loses its file.
+  - **The delete request aborts an open upload session at once**, so no completion can land while the job is pending.
+  - **attach/detach take no Idempotency-Key**: they are idempotent by their natural key.
+  - **GC re-drives assets left `deleting`** (a lost enqueue); a dry run changes nothing at all, re-drives included.
+  - **The GC schedule is Task 14's**, with the other maintenance jobs and the single-runner lock.
+
+### Verification
+- `npm test`: **848 of 848** pass. New: the GC rule (age from the later of status and detach, attached never, expired at once, other states never); the full transition table (every state to `deleting`, never back); `statusChangedAt` only on status changes; `asset.deleted`; originals under their type; the cancellation watcher (aborts at `deleting` or a gone asset with `AssetDeletedError`, follows the job's own signal, survives a failed read, stops polling); the attach request (number or string ids, bad types and ids); config defaults and bounds (dry run on, tombstone ≥ dead events).
+- `npm run test:int`: **271 of 271** pass, including **13 lifecycle tests** (worker and api runtimes, PostgreSQL, MinIO, BullMQ, FFmpeg):
+  - **a never-attached ready asset is collected** after the (test) GC age; the delete job removes every object (originals at the old and new key, outputs), its outputs and jobs; the edge block is written; `GET` answers `deleted`
+  - **`asset.deleted` is delivered after the child rows are gone**
+  - young and attached assets stay; failed and expired ones are collected
+  - **the dry run deletes nothing** (and logs each candidate); **the cap holds** (2 per run, the third next run)
+  - **detach restarts the GC age; re-attaching in time keeps the asset**
+  - **an attach between GC's query and its transaction wins**: the asset stays `ready`, with its reference
+  - attach/detach idempotent per record (`812` and `"812"` are the same), 400 and 404
+  - **an attached asset: 409 `ASSET_ATTACHED`; force without admin: 403; force with admin: 202**; attach to a deleting asset: 409 `ASSET_DELETED`; references removed
+  - **every object deleted; a repeated DELETE answers 202 and changes nothing** (same version, one `asset.deleted`)
+  - a pending multipart upload: the session aborted, no multipart upload left, completion refused
+  - **a job still running: the delete job waits (touching nothing), then removes the segment the job uploaded late**; a job that never stops: proceeds after the configured wait
+  - **a real 1080p video being transcoded: DELETE → its FFmpeg is stopped, no rendition finishes, the asset ends `deleted` with nothing left in storage**
+  - the relocation also moves originals of settled assets and leaves a processing one for later
+- `npm run test:storage`: 34 of 34; `npm run test:edge`: 95 of 95.
+- `npm run lint` (no warnings), Prettier, `tsc`, `npm run build` clean; `npm run openapi:check` up to date; `prisma migrate diff`: no drift.
+
+### Problems found and fixed during the phase
+- **Prisma's own migration would have failed on a table with rows** (a new NOT NULL column without a value); hand-written with a backfill.
+- **`ASSET_ATTACHED` and `ASSET_DELETED` answered 422** (unlisted domain codes default to it); mapped to 409.
+- **A shell heredoc kept backslashes** in a template literal, which broke compilation; rewritten with the editor.
+
+### Known gaps
+- **GC and the tombstone purge aren't scheduled yet** (Task 14); deletions requested through the API run now.
+- **The GC dry run must be switched off by hand** (`ASSET_GC_DRY_RUN=false`) after the first production week.
+- **The lifecycle rules and `npm run storage:relocate -- --apply` are manual steps** per environment (docs/storage-lifecycle.md), not run here.
+- **A delete job that fails for good** waits for the next GC run to be enqueued again (and for Task 14 to schedule GC). *(Closed in Phase 14: the lost-work reconciler re-drives it.)*
+- **Cancellation can take up to the check interval** (10 s) plus FFmpeg's exit; the delete job's wait absorbs it.
+- **No "unblock" or "undelete":** a deletion is final.
+
+### Open questions for Phase 14 (maintenance and reconciliation jobs)
+The plan fixes: scheduled jobs on the `maintenance` queue, one instance per job through a lock behind a `LockPort`; expired sessions, missed single-PUT uploads, lost processing jobs (decided from the database; a new `ProcessingJob` rather than the held id), stalled outbox events, orphan originals, temp disk; every job safe to run any time, intervals from config. Still open:
+1. **Scheduling:** BullMQ repeatable jobs (Redis holds the schedule; one run per interval across workers), or a timer in each worker plus the lock? And the lock: PostgreSQL advisory lock or Redis?
+2. **Intervals:** e.g. expired sessions every 5 min, missed uploads every 5 min, lost jobs every 5 min, GC hourly, tombstone and outbox purges daily, orphans daily, temp disk hourly. Different values?
+3. **Lost jobs:** what counts as stuck: `queued` with no queue job for N min (5?), `processing` with no progress for how long (per pipeline: video longer)? How many re-enqueues before the asset fails (`PROCESSING_LOST`)?
+4. **Missed uploads:** how old must an unconfirmed single-PUT session be before the job looks (e.g. 10 min, so Main's own complete call goes first)?
+5. **Orphan objects:** grace period (e.g. 24 h after the object's last modified) and whether outputs without an asset row are swept too (tombstone purges leave none, but crashes might).
+6. **Purges** wired now: idempotency records, inbox messages, sent (30 d) and dead (90 d) outbox events, tombstones (90 d). Any to keep longer, or export before deleting?
+7. **The "flush Redis mid-processing" test:** in-process with `FLUSHDB` on the test Redis database, then run the reconcilers directly?
+
+---
+
+## Phase 14 — Maintenance and reconciliation jobs
+
+**Completed:** 2026-12-05 · **Plan task:** 14 · **Milestone:** M5 (Production-ready), in progress
+
+### Answers that shaped this phase
+- **Scheduling and lock:** no BullMQ repeatable jobs (the schedule would vanish with a Redis flush). A timer in each worker (`@nestjs/schedule`) plus a lock; the winner runs the work directly. `LockPort` on a PostgreSQL lease table (`name`, `owner`, `leasedUntil`, `lastStartedAt`, `lastFinishedAt`, `lastResult`): conditional UPDATE when free or expired, renewed while running, released at the end. Deletion jobs stay on the `maintenance` queue.
+- **Intervals (config, ±10 % jitter):** expired sessions, missed single-PUT uploads, lost jobs and the stalled-outbox alert every 5 min; GC and the temp-disk sweep hourly; orphan sweep and purges daily.
+- **Lost jobs:** queued with no live queue job for 5 min; processing with no progress for 15 min (30 for video); deleting with no live deletion job for 15 min. A NEW `ProcessingJob`, inheriting completed checkpoints and renditions. At most 3 per asset, then `PROCESSING_LOST` (admin can retry).
+- **Missed uploads:** pending single-PUT sessions older than 10 min and within the TTL; HEAD, then confirmUpload; 200 per run. Multipart never completed.
+- **Orphans:** listed by asset folder (delimiter listing); orphaned when the row is missing, deleted or expired and the newest object is older than 24 h; both buckets; dry run and a cap. Old version folders left (future work).
+- **Purges:** batches of 5,000; idempotency 24 h, inbox 7 d, sent events 30 d, dead events 90 d, tombstones 90 d; no export.
+
+### Delivered
+- **`LockPort`** (src/common/locks) and **`PrismaLeaseLock`** (`LocksModule`, worker): acquire / renew / release, each one statement on the database's clock. Migration `20261205150000_maintenance_leases` (the table, and `processing_jobs.recovery_count`).
+- **`MaintenanceScheduler`** (src/module/maintenance): a timer per job registered with `SchedulerRegistry`, interval ± jitter; cluster jobs take the lease (and only if the job last started ≥ 80 % of an interval ago), renew it every third of `MAINTENANCE_LEASE` and stop if it's lost; local jobs (the temp-disk sweep) run on every worker; a failed run logs `ALERT` and keeps its schedule; `runOnce(name)` for tests and operators. `MaintenanceModule` composes the 11 jobs.
+- **Reconcilers and sweeps** (src/module/asset/application/maintenance; `AssetReconciliationModule`): `RecoverLostWork`, `ConfirmMissedUploads`, `SweepOrphanObjects`, `PurgeTombstones`. Outbox: `CheckStalledOutbox`, `PurgeOutboxEvents`. The existing `ExpireUploadSessions`, `PurgeExpiredIdempotencyRecords`, `PurgeExpiredInboxMessages` and GC now scheduled.
+- **Resuming lost work:** `ProcessingJob.replacing` (inherits checkpoints, counts recoveries), `ProcessingTask.inherited` (a finished rendition under the new job). The video fan-out step now enqueues only renditions not yet succeeded.
+- **Ports:** `JobQueue.isLive` and `JobQueue.requeue` (removes a finished job with the same id first); `StoragePort.listFolders` (delimiter listing, with a contract test); `Workspaces.sweep` also removes this process's own unused workspaces.
+- **Admin retry** (`POST /internal/v1/assets/{id}/retry`, `streaming:admin`): implemented (was 501). 409 `ASSET_NOT_FAILED` otherwise.
+- GC's interim re-drive of `deleting` assets and the `assets.collect` queue job are gone (the reconciler and the scheduler do it).
+- **Config:** `MAINTENANCE_*` (switch, jitter, lease, 8 intervals), `LOST_*`, `MISSED_UPLOAD_*`, `ORPHAN_*` (dry run on by default), `OUTBOX_STALLED_AFTER`, `PURGE_BATCH_SIZE`. The int env sets `MAINTENANCE_ENABLED=false`.
+- **Docs:** ADR 025 (new); ADR 018 and 024 amended; **docs/maintenance.md** (jobs, reading `maintenance_leases`, alerts, dry runs, crashes, losing Redis); docs/job-queue.md; README §7.1 and §12; plan Task 14; CLAUDE.md; .env.example.
+
+### Decisions recorded
+- ADR 025: the scheduler and lease, the jobs and intervals, lost-work rules and recovery, missed uploads, orphans, purges.
+- Choices made within the answers:
+  - **A min gap on the lease** (80 % of the interval since the last start): without it, N workers' timers would run each job N times per interval, one after the other.
+  - **"Processing" also needs nothing live in the queue** before it counts as lost: a job BullMQ still holds is BullMQ's to recover (stalled check, timeout), and a video waiting hours for disk is delayed there, so it's left alone. Replacing a live job would run the asset twice.
+  - **A lost job's unfinished tasks fail with it (`JOB_LOST`)**, so a later deletion doesn't wait for "running" tasks that will never end.
+  - **The fan-out step runs again for a resumed video** (its checkpoint isn't inherited), enqueuing only the renditions still missing.
+  - **Deletions are re-driven with `requeue`**, which removes a finished job with the same id: a failed delete job is still held by Redis, so a plain enqueue would be a no-op.
+  - **The admin retry starts from the beginning** (a fresh job, recovery count 0).
+  - **The stalled-outbox alert counts due events nobody claims**, not events waiting for their next retry (those are Main being down, already visible as webhook retries).
+  - **The orphan sweep's dry run is on by default**, like GC's.
+  - **The temp-disk sweep runs on every worker** (no lease): each has its own disk.
+
+### Verification
+- `npm test`: **862 of 862** pass. New: the scheduler (lease-only runs and their recorded result; another instance skipped within the interval; local jobs on every instance; renewal, and a lost lease stopping the run; a failed run released and rescheduled; interval ± jitter, repeated until stopped); `ProcessingJob.replacing` (checkpoints kept but those redone, recovery count); config defaults and bounds.
+- `npm run test:int`: **280 of 280** pass (the full run had 278: two older tests still expected the retry route to answer 501; updated and re-run), including **8 maintenance tests** (worker runtime, PostgreSQL, MinIO, BullMQ on the test Redis database, FFmpeg):
+  - **two schedulers race for one job: exactly one runs it**; the lease row records its result; **a crashed holder's lease blocks the job until it expires, then another instance runs it**
+  - **the timers keep firing after `FLUSHDB`**
+  - **`FLUSHDB` mid-processing:** two queued documents, one mid-way (a step done, its job running) and a deletion all lose their queue jobs; one run of `recover-lost-work` replaces three jobs and re-drives the deletion; **every asset ends `ready` or `deleted`**; the interrupted one's new job kept the step done before
+  - **a re-enqueued video resumes from its finished renditions:** after some renditions finish, the consumer stops and Redis is flushed; the new job keeps those renditions as they were (same start and end times), encodes only the rest, and the video becomes `ready`
+  - **after 3 recoveries the 4th loss fails the asset with `PROCESSING_LOST`** (`asset.processing.failed` with its message, an `ALERT`); **the admin retry queues it again** with a fresh job
+  - **a missed single-PUT upload is confirmed** after 10 min (a younger one isn't); **a multipart session is never completed, and expires**
+  - **orphan folders** (no row, a pre-Task-13 folder, a deleted asset's leftovers) are kept while young, **reported in a dry run without deleting**, then deleted; a live asset's folder is untouched
+  - **purges remove only rows past retention, in batches** (5 → 2 + 2 + 1): sent and dead events (a pending one is never purged), tombstones (a live asset kept), inbox messages, idempotency records
+  - plus a contract test for `listFolders` (`npm run test:storage`: **35 of 35**)
+- `npm run test:edge`: 95 of 95. `npm run lint` (no warnings), Prettier, `tsc`, `npm run build` clean; `npm run openapi:check` up to date; `prisma migrate diff`: no drift.
+
+### Problems found and fixed during the phase
+- **The FLUSHDB guard refused the test database:** Vite's `loadEnv` folds the process environment (which vitest points at the test Redis) into what it reads, so ".env's" URL looked like the test one. The guard reads `.env` itself now, and refuses database 0 too.
+- **Repeated runs in a test were skipped by the lease's min gap** (correctly); tests clear the lease to stand in for "the next interval".
+- **A test faked a completed validation step without what validation records** (`detectedContentType`), so publishing refused; the fake now matches what the step commits.
+- **Two older tests expected the admin retry to answer 501** (planned); they now check its validation, 404 and scope.
+- Shell heredocs mangled backslashes again (a regex, a template literal); fixed with the editor.
+
+### Known gaps
+- **Alerts are log lines** (`ALERT …`); metrics and alert rules come with Task 15.
+- **Old version folders** (`outputs/{id}/v{n}/` below the current profile) aren't swept; there's no re-encode to a new profile yet.
+- **The dry runs (GC, orphans) must be switched off by hand** after the first production week.
+- **A video recovered more than once inherits renditions encoded by any earlier job**; if the encoding profile changed in between, the old renditions are reused (only a manual retry starts afresh).
+- **`recover-lost-work` looks at 200 assets per status per run**; a larger backlog takes several runs.
+
+### Open questions for Phase 15 (observability and operations)
+The plan fixes: structured logs with `correlationId`, `assetId` and `jobId` on every line; metrics through a `MetricsPort` (queue depth and age, step duration, failures by `errorCode`, outbox lag, webhook failures, free disk); OpenTelemetry traces across the API, the job and the webhook; admin endpoints (retry, replay, job and step history); alerts as config or docs. Still open:
+1. **Metrics backend:** Prometheus scrape (`/metrics` on each runtime; behind what auth?) or OpenTelemetry metrics pushed to a collector (OTLP)? Which one does the platform run?
+2. **Tracing:** OTLP to which collector, which sampling rate (all in staging, e.g. 10 % in production), and which propagation header between Main and Streaming (W3C `traceparent`)? Should Main send it?
+3. **Logs:** keep pino-style JSON to stdout for the platform to ship? Any field names it requires (`trace_id`, `service.name`)?
+4. **Today's `ALERT` lines:** turn each into a metric plus a documented alert rule (Prometheus rules / your alerting tool), and keep the log line?
+5. **Alert thresholds:** queue age (e.g. document > 10 min, video > 1 h), failure spike (e.g. > 5 % of jobs in 15 min), outbox lag (oldest due event > 10 min), dead events (> 0), free disk (< 20 %), stalled maintenance (a job not finished in 3 intervals)?
+6. **Admin history endpoint:** `GET /internal/v1/admin/assets/{id}/history` (jobs, steps with times, tasks, attempts, errors, outbox events with delivery state)? Anything else an operator needs without SSH (e.g. the `maintenance_leases` view, re-running a maintenance job on demand)?
+7. **Dashboards:** shipped as JSON (e.g. Grafana) in the repo, or only the alert rules?
+
+---
+
 ## Work needed on Main's side
 
 Things the Main (.NET) team must do for the integration. This list grows with each phase.
@@ -1374,3 +1958,69 @@ Things the Main (.NET) team must do for the integration. This list grows with ea
    - once transcoded, `renditions` (name, size, bitrates) and `audioTrack`
 
    The playable outputs arrive in Task 10.
+
+### From Phase 10: HLS packaging and thumbnails
+1. **Video still waits in production.** Video assets are accepted and stay `queued` until video is switched on, after Task 12 and a manual end-to-end playback check. In test environments they reach `ready`.
+2. **The `ready` event** (`asset.processing.completed`) has a `data` object for videos:
+   - `durationSeconds`, `width`, `height` (the top rendition), `profileVersion`
+   - `renditions`: `[{ name, width, height, averageBitrate, peakBitrate }]`
+   - `hasAudio`, `hasPoster`, `hasThumbnailStrip`
+
+   It holds **no URLs or keys**: Main builds playback URLs from `assetId` (the URL scheme and tokens come in Task 12). Webhook delivery itself comes in Task 11.
+3. **What a player gets** (from Task 12, through the token path):
+   - `master.m3u8`: HLS, fMP4, every URI relative
+   - `poster.jpg` when `hasPoster`
+   - `thumbs/thumbnails.vtt` when `hasThumbnailStrip`, a WebVTT whose cues point to sprite sheets with `#xywh=` (the format video.js, Plyr and Shaka read for scrubbing previews)
+4. **Regenerate the typed client.** The asset view's output `kind` enum lists `thumbnail_sheet` and `thumbnail_vtt` in place of `thumbnail_strip`. That value was never sent, so no stored data changes.
+
+### From Phase 11: webhooks and scopes
+Full receiver guide: `docs/webhooks.md`.
+1. **Add a `scope` claim to every service token — ship it with this release.** `"scope": "streaming:internal"` on normal calls. Without it, every call to `/internal/v1` gets `403 INSUFFICIENT_SCOPE`.
+2. **Mint admin-scoped tokens only from admin backend paths.** `streaming:admin` (e.g. `"streaming:internal streaming:admin"` when both are needed) is only for the admin replay (`POST /internal/v1/admin/events/replay`) and the coming admin retry. Never from the code that serves ordinary course traffic.
+3. **Expose one webhook endpoint per environment** and give Streaming its URL (https). All six event types arrive there: `asset.uploaded`, `asset.processing.started`, `asset.processing.completed`, `asset.processing.failed`, `asset.expired`, `asset.deleted`.
+4. **Create the webhook secret:** at least 32 random bytes (`openssl rand -base64 32`) with a key id, per environment, in Main's secret store and Streaming's (`WEBHOOK_SIGNING_KEY_ID`, `WEBHOOK_SIGNING_SECRET`). Never in git.
+5. **Verify the signature over the RAW body, before parsing:**
+   - look the secret up by `X-Streaming-Key-Id` in a set: the current key and, during a rotation, the previous one
+   - reject a `X-Streaming-Timestamp` more than 5 min from Main's clock
+   - compare `v1=` + hex HMAC-SHA256(secret, `${timestamp}.${rawBody}`) in constant time
+   - answer `401` when any check fails
+6. **Dedupe by `eventId`** (keep ids at least 30 days), and **apply an event only if its `assetVersion` is newer** than the one stored for the asset. Events can arrive more than once and in any order; versions have gaps.
+7. **Answer `2xx` only after the event is safely recorded.** Answer `400`/`410`/`422` only for events Main will never accept: they are not retried. Anything else is retried for 24 h (`429`/`503` with `Retry-After` are honoured).
+8. **Rotate the webhook key** in this order: Main adds the new key to its accepted set → Streaming switches → Main removes the old key after 24 h.
+9. **No progress events.** For a progress bar, poll `GET /internal/v1/assets/{assetId}`.
+10. **`asset.processing.failed` carries `errorMessage`,** a fixed sentence per `errorCode`, safe to log or show.
+11. **Regenerate the typed client:** `replayEvents` is new, and every operation documents `403`.
+
+### From Phase 12: delivery tokens and the edge
+Full guide: `docs/delivery.md`; the token spec: ADR 023 §1; test vectors: `docs/delivery-token-vectors.json`.
+1. **Sign play, view and download tokens locally**, with the published spec, only for `ready` assets. Check the implementation against every case in the vectors file (signing and verification). Never put a user id, email or name in a token; `sid` is an optional random session id only Main can map to a user.
+2. **Use the delivery key set of the environment**, separate from the webhook secret and the service-token keys. Sign with the current `kid` only. Rotation: the edge gets the new key → Main and Streaming switch to it → the old key is removed from the edge after 24 h.
+3. **Store from the ready event** (`asset.processing.completed`) what the URLs need:
+   - videos: `profileVersion` (in the play URL) and `durationSeconds` (the play token lives duration + 1 h, 1–6 h), `hasPoster`
+   - images: `variants` (`name` → `images/{name}.webp`)
+   - documents, files, images: `contentType`, for the download name's extension
+4. **Build the URLs** as in docs/delivery.md: `/play/{assetId}/v{pv}/{token}/master.m3u8`, `/view/{assetId}/{token}/file` (or `images/{name}.webp`, `v{pv}/poster.jpg`), `/download/{assetId}/{token}/{fileName}`.
+5. **Append the original file name to download URLs** (percent-encoded, with the extension of the real type: `notes.pdf` that is a DOCX → `notes.docx`). It only sets the saved file name.
+6. **Lifetimes:** play = duration + 1 h (1–6 h), view 24 h, download 1 h. The edge refuses tokens expiring more than 24 h ahead.
+7. **Player renewal:** on a 403 from the edge (`{"error":"expired"}`), the player asks Main for a new URL and resumes.
+8. **Use the fallback endpoints until local signing is ready:** `POST /internal/v1/playback-sessions`, `/view-sessions`, `/download-sessions` (`{ assetId, sessionId?, fileName? }`) return the full URL and `expiresAt`. Errors: 404, 409 `ASSET_NOT_READY`, 422 `NOT_DELIVERABLE`, 503 `DELIVERY_NOT_CONFIGURED`.
+9. **To take an asset down at once**, an admin backend calls `POST /internal/v1/admin/assets/{assetId}/block` (scope `streaming:admin`), and Main stops issuing tokens for it. There is no user-level revocation: stop issuing tokens to that user.
+10. **Give Streaming the LMS front-end origins** per environment (for the edge's CORS list).
+11. **Regenerate the typed client:** the three session operations and `blockAsset` are new.
+
+### From Phase 13: references and deletion
+1. **Attach every record that uses an asset:** `POST /internal/v1/assets/{assetId}/attach` with `{ "refType": "section_video", "refId": 812 }` when the record is saved with it; **detach** (same body, `/detach`) when the record stops using it or is deleted. Both are idempotent per record: retrying is always safe.
+2. **An asset nobody attaches is deleted 7 days after it is ready or failed** (or after its last detach). Attach before then; Main's own failed saves are cleaned up this way.
+3. **Delete** with `DELETE /internal/v1/assets/{assetId}` → `202 { status: "deleting" }`; `asset.deleted` follows. Repeat it freely: the same 202.
+   - `409 ASSET_ATTACHED`: still attached. Detach first, or (admin backend only) `?force=true` with a `streaming:admin` token.
+   - `409 ASSET_DELETED` on attach: the asset is being deleted or is gone; don't reference it.
+4. **Treat `asset.deleted` as final:** stop showing the asset and stop signing delivery tokens for it.
+5. **`GET` of a deleted asset answers `status: "deleted"` for 90 days, then 404.**
+6. **Regenerate the typed client:** attach, detach and delete are implemented (no longer `planned`); the asset view has `referenceCount`.
+
+### From Phase 14: maintenance and reconciliation
+1. **New `errorCode` on failed assets: `PROCESSING_LOST`** — processing was lost (e.g. the queue was flushed) more than 3 times; not the user's fault. An admin backend can retry it.
+2. **Admin retry is implemented:** `POST /internal/v1/assets/{assetId}/retry` with a `streaming:admin` token → `202 { status: "queued" }`; the asset is processed again from the start. `409 ASSET_NOT_FAILED` unless the asset is `failed`.
+3. **Single-PUT uploads are confirmed even if Main's complete call is lost** (after about 10 min); Main still sees the normal `asset.uploaded` and processing events. Multipart uploads still need the complete call.
+4. **Tombstones are purged after 90 days:** `GET` of a deleted asset then answers 404.
+5. **Regenerate the typed client:** `retryAsset` is implemented (no longer `planned`).

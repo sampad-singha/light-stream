@@ -50,7 +50,7 @@ const NOT_OPEN =
  */
 @ApiTags('uploads')
 @ApiBearerAuth('service-token')
-@ApiErrorResponses(401)
+@ApiErrorResponses(401, 403)
 @Controller({ path: 'uploads', version: '1' })
 export class UploadsController {
   constructor(

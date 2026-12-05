@@ -180,6 +180,15 @@ export abstract class StoragePort {
     prefix: string;
   }): Promise<number>;
 
+  /**
+   * The "folders" directly under `prefix` (a delimiter listing on `/`): each common prefix,
+   * ending in `/`, page by page. Lists one level, never the objects inside.
+   */
+  abstract listFolders(input: {
+    bucket: BucketRole;
+    prefix: string;
+  }): AsyncIterable<string>;
+
   /** Every object under `prefix`, page by page. */
   abstract list(input: {
     bucket: BucketRole;

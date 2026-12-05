@@ -10,7 +10,6 @@ import {
   TypeNotAllowedError,
   UnsupportedFileTypeError,
 } from '../../../domain/errors.js';
-import { ObjectKeys } from '../../../domain/object-keys.js';
 import {
   allowsContentType,
   normalizeContentType,
@@ -49,7 +48,7 @@ export class ValidationStep implements PipelineStep {
   ) {}
 
   async run({ asset, session }: StepContext): Promise<StepCommit> {
-    const original = ObjectKeys.original(asset.id);
+    const original = session.original;
     const head = await this.storage.headObject(original);
     if (!head) {
       // Storage is the one to blame, not the file: transient, so it is retried.

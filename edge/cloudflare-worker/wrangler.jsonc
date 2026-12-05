@@ -1,0 +1,54 @@
+// The delivery edge verifier (ADR 023, docs/delivery.md).
+// Top level: local development and tests (wrangler dev, Vitest). Deploy with an environment:
+//   npx wrangler deploy --env staging | --env production
+// Bindings are not inherited by environments, so each lists its own. Replace every
+// REPLACE_* value before the first deploy (they are not secrets). The signing keys are a
+// secret: npx wrangler secret put DELIVERY_KEYS --env <env>  (JSON: {"kid":"secret",...}).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "streaming-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // The Cache API doesn't work on workers.dev: always a custom domain.
+  "workers_dev": false,
+  "r2_buckets": [{ "binding": "OUTPUTS", "bucket_name": "streaming-outputs" }],
+  "kv_namespaces": [{ "binding": "DENY_LIST", "id": "local-deny-list" }],
+  "vars": {
+    "ALLOWED_ORIGINS": "http://localhost:4200",
+    "BROWSER_MAX_AGE_SECONDS": "600",
+    "CLOCK_SKEW_SECONDS": "60",
+    "MAX_TOKEN_LIFETIME_SECONDS": "86400",
+    "DENY_LIST_CACHE_SECONDS": "60",
+    "CACHE_MAX_OBJECT_BYTES": "524288000"
+  },
+  "env": {
+    "staging": {
+      "name": "streaming-edge-staging",
+      "routes": [{ "pattern": "REPLACE_STAGING_MEDIA_HOST", "custom_domain": true }],
+      "r2_buckets": [{ "binding": "OUTPUTS", "bucket_name": "REPLACE_STAGING_OUTPUTS_BUCKET" }],
+      "kv_namespaces": [{ "binding": "DENY_LIST", "id": "REPLACE_STAGING_KV_NAMESPACE_ID" }],
+      "vars": {
+        "ALLOWED_ORIGINS": "REPLACE_STAGING_LMS_ORIGINS",
+        "BROWSER_MAX_AGE_SECONDS": "600",
+        "CLOCK_SKEW_SECONDS": "60",
+        "MAX_TOKEN_LIFETIME_SECONDS": "86400",
+        "DENY_LIST_CACHE_SECONDS": "60",
+        "CACHE_MAX_OBJECT_BYTES": "524288000"
+      }
+    },
+    "production": {
+      "name": "streaming-edge-production",
+      "routes": [{ "pattern": "REPLACE_PRODUCTION_MEDIA_HOST", "custom_domain": true }],
+      "r2_buckets": [{ "binding": "OUTPUTS", "bucket_name": "REPLACE_PRODUCTION_OUTPUTS_BUCKET" }],
+      "kv_namespaces": [{ "binding": "DENY_LIST", "id": "REPLACE_PRODUCTION_KV_NAMESPACE_ID" }],
+      "vars": {
+        "ALLOWED_ORIGINS": "REPLACE_PRODUCTION_LMS_ORIGINS",
+        "BROWSER_MAX_AGE_SECONDS": "600",
+        "CLOCK_SKEW_SECONDS": "60",
+        "MAX_TOKEN_LIFETIME_SECONDS": "86400",
+        "DENY_LIST_CACHE_SECONDS": "60",
+        "CACHE_MAX_OBJECT_BYTES": "524288000"
+      }
+    }
+  }
+}

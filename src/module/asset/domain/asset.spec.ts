@@ -1,6 +1,7 @@
-import { Asset } from './asset.js';
+import { Asset, eventData } from './asset.js';
 import {
   ASSET_STATUSES,
+  PUBLISHED_EVENT_TYPES,
   canTransition,
   type AssetStatus,
 } from './asset-status.js';
@@ -9,7 +10,7 @@ import {
   MissingErrorCodeError,
 } from './errors.js';
 
-// Written out independently of the implementation's table: README §6.
+// Written out independently of the implementation's table: README §6, ADR 024.
 const ALLOWED: ReadonlyArray<[AssetStatus, AssetStatus]> = [
   ['pending_upload', 'uploaded'],
   ['pending_upload', 'expired'],
@@ -17,9 +18,16 @@ const ALLOWED: ReadonlyArray<[AssetStatus, AssetStatus]> = [
   ['queued', 'processing'],
   ['processing', 'ready'],
   ['processing', 'failed'],
-  ['ready', 'deleting'],
   ['failed', 'queued'],
+  // Anything not yet deleting can be deleted, processing included (ADR 024).
+  ['pending_upload', 'deleting'],
+  ['uploaded', 'deleting'],
+  ['queued', 'deleting'],
+  ['processing', 'deleting'],
+  ['ready', 'deleting'],
   ['failed', 'deleting'],
+  ['expired', 'deleting'],
+  // Only deleted leaves deleting; deleted is final.
   ['deleting', 'deleted'],
 ];
 const isAllowed = (from: AssetStatus, to: AssetStatus) =>
@@ -41,8 +49,9 @@ function assetIn(status: AssetStatus, version = 5): Asset {
     metadata: {},
     detectedContentType: null,
     errorCode: status === 'failed' ? 'PREVIOUS_ERROR' : null,
-    attached: false,
     profileVersion: null,
+    statusChangedAt: AT,
+    lastDetachedAt: null,
     createdAt: AT,
     updatedAt: AT,
   });
@@ -87,15 +96,17 @@ describe('Asset', () => {
     expect(asset.status).toBe('pending_upload');
     expect(asset.version).toBe(1);
     expect(asset.isNew).toBe(true);
-    expect(asset.attached).toBe(false);
+    expect(asset.statusChangedAt).toEqual(AT);
+    expect(asset.lastDetachedAt).toBeNull();
     expect(asset.pendingEvents).toHaveLength(0);
   });
 
-  it('records one event per change, carrying the version that change produced', () => {
+  it('records one event per published change, carrying the version that change produced', () => {
     const asset = assetIn('pending_upload', 1);
 
     asset.transitionTo('uploaded', { at: AT });
-    asset.transitionTo('queued', { at: LATER });
+    asset.transitionTo('queued', { at: LATER }); // internal: a version, no event
+    asset.transitionTo('processing', { at: LATER });
 
     expect(asset.pendingEvents).toEqual([
       expect.objectContaining({
@@ -106,13 +117,14 @@ describe('Asset', () => {
         occurredAt: AT,
       }),
       expect.objectContaining({
-        eventType: 'asset.queued',
-        assetVersion: 3,
-        from: 'uploaded',
-        to: 'queued',
+        eventType: 'asset.processing.started',
+        assetVersion: 4,
+        from: 'queued',
+        to: 'processing',
         occurredAt: LATER,
       }),
     ]);
+    expect(asset.version).toBe(4);
     expect(asset.updatedAt).toEqual(LATER);
     expect(asset.persistedVersion).toBe(1);
   });
@@ -177,4 +189,96 @@ describe('asset processing facts', () => {
     expect(asset.pendingEvents).toEqual([]);
     expect(asset.updatedAt).toEqual(LATER);
   });
+});
+
+describe('eventData', () => {
+  it('carries the status and type; on failure the code and its fixed message', () => {
+    const asset = assetIn('processing');
+    asset.transitionTo('failed', { at: LATER, errorCode: 'CORRUPT_FILE' });
+
+    expect(eventData(asset.pendingEvents[0]!)).toEqual({
+      status: 'failed',
+      assetType: 'video',
+      errorCode: 'CORRUPT_FILE',
+      errorMessage: 'The file is damaged or cannot be read.',
+    });
+  });
+
+  it('gives an unknown code a generic message, never the exception text', () => {
+    const asset = assetIn('processing');
+    asset.transitionTo('failed', { at: LATER, errorCode: 'OBJECT_NOT_FOUND' });
+
+    expect(eventData(asset.pendingEvents[0]!)).toMatchObject({
+      errorCode: 'OBJECT_NOT_FOUND',
+      errorMessage: 'Processing failed.',
+    });
+  });
+
+  it('puts the ready facts at the top level, and only on completion', () => {
+    const ready = assetIn('processing');
+    ready.transitionTo('ready', { at: LATER, data: { durationSeconds: 12 } });
+    const uploaded = assetIn('pending_upload');
+    uploaded.transitionTo('uploaded', { at: LATER, data: { ignored: true } });
+
+    expect(eventData(ready.pendingEvents[0]!)).toEqual({
+      status: 'ready',
+      assetType: 'video',
+      durationSeconds: 12,
+    });
+    expect(eventData(uploaded.pendingEvents[0]!)).toEqual({
+      status: 'uploaded',
+      assetType: 'video',
+    });
+  });
+
+  it('writes no event for the internal steps queued and deleting', () => {
+    const retried = assetIn('failed');
+    retried.transitionTo('queued', { at: LATER });
+    const deleting = assetIn('ready');
+    deleting.transitionTo('deleting', { at: LATER });
+
+    expect(retried.pendingEvents).toEqual([]);
+    expect(deleting.pendingEvents).toEqual([]);
+    expect(PUBLISHED_EVENT_TYPES).toEqual([
+      'asset.uploaded',
+      'asset.processing.started',
+      'asset.processing.completed',
+      'asset.processing.failed',
+      'asset.expired',
+      'asset.deleted',
+    ]);
+  });
+});
+
+describe('deletion', () => {
+  it('records when the status changed, and only then', () => {
+    const asset = assetIn('ready');
+    asset.recordMetadata({ extra: 1 }, LATER);
+    expect(asset.statusChangedAt).toEqual(AT);
+
+    asset.transitionTo('deleting', { at: LATER });
+    expect(asset.statusChangedAt).toEqual(LATER);
+  });
+
+  it('writes asset.deleted when the deletion finishes', () => {
+    const asset = assetIn('deleting');
+    asset.transitionTo('deleted', { at: LATER });
+
+    expect(asset.pendingEvents).toEqual([
+      expect.objectContaining({
+        eventType: 'asset.deleted',
+        from: 'deleting',
+        to: 'deleted',
+      }),
+    ]);
+  });
+
+  it.each(['ready', 'processing', 'queued', 'expired'] as const)(
+    'never goes back from deleting to %s',
+    (to) => {
+      expect(() =>
+        assetIn('deleting').transitionTo(to, { at: LATER }),
+      ).toThrow();
+    },
+  );
 });

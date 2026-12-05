@@ -1,0 +1,7 @@
+node_modules/
+# wrangler's local state (dev R2/KV/cache) and build output
+.wrangler/
+dist/
+# Local secrets for `wrangler dev` (DELIVERY_KEYS). Never commit.
+.dev.vars
+.dev.vars.*

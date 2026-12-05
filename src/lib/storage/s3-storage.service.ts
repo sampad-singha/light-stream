@@ -491,6 +491,27 @@ export class S3StorageService extends StoragePort implements OnModuleDestroy {
     } while (token);
   }
 
+  async *listFolders(input: {
+    bucket: BucketRole;
+    prefix: string;
+  }): AsyncIterable<string> {
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket(input.bucket),
+          Prefix: input.prefix,
+          Delimiter: '/',
+          ContinuationToken: token,
+        }),
+      );
+      for (const p of page.CommonPrefixes ?? []) {
+        if (p.Prefix) yield p.Prefix;
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+  }
+
   async checkHealth(): Promise<void> {
     const names = new Set(Object.values(this.buckets));
     await Promise.all(

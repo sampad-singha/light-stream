@@ -168,7 +168,7 @@
 
 **Architectural decisions**
 - Ports `JobQueue` (enqueue) and `JobWorkers` (consume, worker only), with a `JobConsumer` the application implements. The default adapter is BullMQ (ADR 018).
-- Use separate queues per workload: `video`, `document`, `image`, `webhooks` and `maintenance`. Each has its own concurrency setting, so a video backlog never blocks documents or webhooks. `webhooks` and its retry policy come in Task 11; generic files run on `document`.
+- Use separate queues per workload: `video`, `document`, `image` and `maintenance`. Each has its own concurrency setting, so a video backlog never blocks documents. Generic files run on `document`. Webhooks have no queue: the worker's dispatcher polls the outbox table (Task 11, ADR 022).
 - **Job IDs: the queue job id is the `ProcessingJob` row id (`job_…`).** A duplicate enqueue with the same id is a no-op. An admin retry creates a new `ProcessingJob` row, so a new job id, and the old attempt history is kept. The reconciler decides from the DB status, not from Redis: a failed job keeps its id in Redis for its retention period, so re-adding it would be ignored.
 - Retry policy per queue comes from config: max attempts, exponential backoff (30 s doubling to at most 30 min, ±20 % jitter), and a hard timeout per job that **stops the work** (its signal kills child processes). BullMQ has no job timeout of its own; the adapter's wrapper provides it.
   - video 3 attempts, 2 h; document and image 5 attempts, 10 min; maintenance 3 attempts, 15 min. Concurrency per worker: video 1, document 4, image 4, maintenance 1.
@@ -213,7 +213,7 @@
 **Goal:** Convert a source video into the renditions in the encoding ladder.
 
 **Architectural decisions**
-- `TranscoderPort` (probe, encode a rendition, encode the audio, measure bitrates; capture frame in Task 10). The default adapter runs FFmpeg as a child process with the job's abort signal, progress parsing and a stall watchdog (no progress for 10 min: killed, transient).
+- `TranscoderPort` (probe, encode a rendition, encode the audio; capture frames in Task 10, which also moved bitrate measurement onto the HLS segments). The default adapter runs FFmpeg as a child process with the job's abort signal, progress parsing and a stall watchdog (no progress for 10 min: killed, transient).
 - **Encoding profiles are versioned config** (`src/config/encoding-profiles.ts`). The asset stores `profileVersion`, and outputs live under `v{profileVersion}/`, so a future re-encode never overwrites live files. **Profile v1** (ADR 020): 1080p/720p/480p/360p by the short side; H.264 High 8-bit yuv420p; capped CRF 23 with maxrate 5/3/1.5/0.8 Mbps and bufsize 2 × maxrate; veryfast; source fps capped at 30, CFR; keyframes every 2 s with no scene cuts; AAC-LC 128 kbps stereo 48 kHz encoded once as a shared track; rotation applied; HDR/10-bit tone-mapped to 8-bit SDR (zscale).
 - Skip renditions larger than the source resolution; keep the aspect ratio. Record each rendition's measured average and peak (per 6 s segment) bitrate.
 - **Fan-out and fan-in:** one child job per rendition and one for audio, plus a parent "finalize" job that runs when all children succeed (BullMQ flows behind the port). Ids derive from the `ProcessingJob` id: `job_…-1080p`, `job_…-audio`, `job_…-finalize`. Each child retries on its own; one failing for good fails the asset. Children are rows in `processing_tasks`.
@@ -232,15 +232,38 @@
 
 **Goal:** Outputs a standard HLS player can play.
 
-**Architectural decisions**
-- Format: HLS with **fMP4 (CMAF) segments**. That keeps the door open for DASH and DRM later without re-packaging. Use TS only if a target device needs it (record that in an ADR).
-- Segment length is config (for example 4–6 seconds). Write a master playlist plus one playlist per rendition.
-- **All URIs inside playlists are relative.** This is required for the path-token delivery scheme in Task 12, and it makes the outputs work on any CDN.
+**Architectural decisions** (ADR 021)
+- **Format:** HLS with **fMP4 (CMAF) segments**, VOD playlists, **6 s segments** on the 2 s keyframes, so boundaries line up across renditions. fMP4 keeps the door open for DASH and DRM later without re-encoding. Use TS only if a target device needs it (record that in an ADR).
+- **`PackagerPort`**; the default adapter is FFmpeg's HLS muxer with `-c copy`, which writes the segments and the per-rendition and audio playlists. Shaka Packager can replace it (e.g. for DRM).
+  - `-avoid_negative_ts disabled` keeps the B-frame delay and the AAC priming as edit lists, so audio and video start together.
+- **Encode, then segment, in each rendition job:** encode, package, upload the segments and then the playlist, delete the local files. **No encoded MP4 is stored**, and Task 9's intermediate uploads are removed. The original is kept; re-encodes start from it.
+- **The master playlist is written by our code**, in the finalize job, from known data:
+  - `CODECS` (from the encoded streams), `RESOLUTION`, `FRAME-RATE`
+  - `BANDWIDTH` (the measured peak segment bitrate, video plus audio) and `AVERAGE-BANDWIDTH`
+  - one shared `AUDIO` group
+  - **no audio-only variant** (a player could switch to it and show black); the audio playlist stays available for a future "listen only" mode
+- **All URIs inside playlists and the thumbnail WebVTT are relative.** This is required for the path-token delivery scheme in Task 12, and it makes the outputs work on any CDN.
 - Outputs are immutable, with long-lived cache headers set at upload.
-- Thumbnails: a poster image plus an optional thumbnail strip for scrubbing. Stored as `AssetOutput` entries.
-- After finalize: the asset becomes `ready`, with an outbox event that includes duration, dimensions and which outputs are available.
+- **Poster:** a frame from the top rendition at 10 % of the duration (at least 1 s).
+  - If it is near-black or a flat colour (thresholds in config), try 20 %, 30 %, then 5 %; if all fail, use the first.
+  - At most 1280 px wide (never upscaled), JPEG quality 80. Stored as `AssetOutput` kind `poster`.
+- **Thumbnail strip, on by default (`THUMBNAILS_ENABLED`),** from the lowest rendition:
+  - one frame every 10 s, 160 px wide, tiled 10 × 10 per JPEG sheet
+  - a WebVTT index with `#xywh=` fragments
+  - stored as kinds `thumbnail_sheet` and `thumbnail_vtt`
+- **Encryption:** none for now. AES-128 or CENC can come later by re-packaging the stored segments, with no re-encode.
+- **After finalize** (`master_playlist → poster → thumbnails → finalizing`, checkpointed; a retry neither duplicates outputs nor resends the event):
+  - the asset becomes `ready`
+  - the outbox event's `data` carries:
+    - `durationSeconds`, the top rendition's `width` and `height`, `profileVersion`
+    - per rendition: name, size, average and peak bitrate
+    - `hasAudio`, `hasPoster`, `hasThumbnailStrip`
+  - **no keys or URLs** (Main builds playback URLs from `assetId`)
+- **Rollout:** an on/off switch per pipeline (`PIPELINE_*_ENABLED`).
+  - Video stays **off in production**. A test environment runs real sample lectures through it against the dev R2 bucket.
+  - Production enablement is after Task 12, after a manual end-to-end playback check.
 
-**Done when:** the master playlist plays in hls.js from MinIO (through a local static proxy), and the poster exists.
+**Done when:** the master playlist plays in hls.js from MinIO (through a local static proxy) and switches renditions, the poster exists, and every URI is relative.
 
 ---
 
@@ -248,34 +271,54 @@
 
 **Goal:** Main is reliably told about every status change.
 
-**Architectural decisions**
-- The outbox table is written in the same transaction as each status change (already done since Task 2). A dispatcher in the worker process publishes pending events through `EventPublisher`.
-- The default publisher is an HTTP webhook:
-  - Sign `timestamp + "." + rawBody` with HMAC-SHA256.
-  - Send signature, timestamp and key-id headers.
-  - Support secret rotation through the key id.
-- Event envelope: `eventId`, `eventType`, `schemaVersion`, `occurredAt`, `assetId`, `assetVersion` and data. Main uses `assetVersion` to ignore stale or out-of-order events.
-- Delivery: retries with exponential backoff and jitter for up to about 24 hours, then the event is marked `dead`. An admin replay endpoint republishes by time range or by asset.
-- Delivery is ordered per asset (one in-flight event per asset). Different assets go out in parallel.
-- Progress is limited: stage changes plus coarse milestones only.
+**Architectural decisions** (ADR 022, docs/webhooks.md)
+- The outbox table is written in the same transaction as each status change (already done since Task 2). **Only the six published types** are written: `asset.uploaded`, `asset.processing.started`, `asset.processing.completed`, `asset.processing.failed`, `asset.expired`, `asset.deleted`. `queued` and `deleting` are internal: the version still increments, with no event. **No progress event**: Main polls `GET /assets/{id}` for progress.
+- A dispatcher in every worker process publishes pending events through `EventPublisher`. **No `webhooks` queue:** the outbox table is the queue.
+  - **Claim in a short transaction, then send:** up to 50 due events, `FOR UPDATE SKIP LOCKED`, `leased_until = now + 60 s`, committed before any request. No transaction is open during an HTTP call. An expired lease makes a row claimable again (crash recovery).
+  - Send with concurrency 10; record each result (`sent`, `next_attempt_at`, `dead`) only while still owning the lease. A request starts only while it fits in the lease.
+  - Poll every 1 s while there is work, 2 s growing to 5 s while idle.
+- The default publisher is an HTTP webhook to **one URL per environment** (`WEBHOOK_URL`; unset, nothing is sent):
+  - `X-Streaming-Signature: v1=<hex HMAC-SHA256 of "${timestamp}.${rawBody}">`, `X-Streaming-Timestamp`, `X-Streaming-Key-Id`, `X-Streaming-Event-Id`, `X-Streaming-Event-Type`, `X-Correlation-Id`.
+  - **Every attempt is re-signed** with a fresh timestamp; the `eventId` stays. Main allows 5 min drift.
+  - Streaming signs with one current key; Main accepts current + previous. Rotation: Main adds the new key, Streaming switches, Main drops the old one after 24 h. Secrets are ≥ 32 random bytes, never in git.
+  - 10 s timeout; redirects never followed.
+- **Envelope:** `eventId`, `eventType`, `schemaVersion`, `occurredAt`, `assetId`, `assetVersion` and `data`: `status`, `assetType`, plus `errorCode`/`errorMessage` on failure and the Task 10 ready facts on completion. No snapshot, keys or URLs. The outbox row stores exactly this `data`.
+- **Responses:** any 2xx is delivered; 400, 410, 422 are dead at once; everything else retries (401/403/404 too, with an alert on a run of them). 429 and 503 honour `Retry-After`.
+- **Retries:** 10 s, 30 s, 1 min, 5 min, 15 min, 30 min, then hourly, with jitter, for up to 24 h; then `dead`, with an alert.
+- **No per-asset ordering.** Events go out in creation order, best effort; a dead event never blocks later ones. Main ignores an event whose `assetVersion` isn't newer than the one it stored.
+- **Admin replay:** `POST /internal/v1/admin/events/replay` by asset and/or time range, optional `eventType`, `status` (dead by default), `dryRun`; at most 10,000 per call. Events go back to pending with a fresh retry budget and the same `eventId`.
+- **Scopes** on the service token: every route needs `streaming:internal`, every `/admin` route (and the admin retry route) `streaming:admin`; otherwise 403 `INSUFFICIENT_SCOPE`.
+- Retention: sent 30 days, dead 90 days (purge in Task 14).
 
-**Done when:** a fake Main receiver gets every event once it is up, events sent while it was down arrive after recovery, and duplicates carry the same `eventId`.
+**Done when:** a fake Main receiver gets every event once it is up, events sent while it was down arrive after recovery, and duplicates carry the same `eventId`. Also: a retry has a fresh timestamp and a valid signature; 400/410/422 are dead at once, 500/401/timeouts retried, `Retry-After` honoured; a dead event doesn't block a later one for the same asset; two dispatchers never send the same event at once; a crashed claim is sent once by another instance after its lease; replay (dry run and real, same `eventId`); `/admin` refuses tokens without `streaming:admin`; key rotation verifies with the new key set.
 
 ---
 
 ## Task 12 — Delivery tokens and edge verifier
 
-**Goal:** Secure, cacheable playback and download, without Streaming on the hot path.
+**Goal:** Secure, cacheable playback, viewing and download, without Streaming on the hot path.
 
-**Architectural decisions**
-- **Token format** is documented as a small spec, so any edge can implement it:
-  - HMAC-signed claims: `assetId` or path prefix, `exp`, `kid`, and optionally `sub` and `scope` (`play` or `download`).
-- **Path-token URL scheme:** `/{scope}/{assetId}/{token}/{path}`. Relative playlist URIs from Task 10 carry the token to every segment automatically.
-- `DeliveryTokenSigner` lives in Streaming. It is also published as a shared spec plus key, so **Main can sign tokens locally**. Keys are rotated by `kid`, and verifiers accept the current and previous key.
-- **Edge verifier** is a separate deployable (default: Cloudflare Worker). It checks the token, removes it from the cache key, serves from the edge cache, and falls back to storage on a miss. Downloads set `Content-Disposition`.
-  - To move to another CDN, re-implement the same small verifier there (CloudFront Function, Fastly, Nginx `secure_link`). Streaming and Main stay unchanged.
-- Token lifetime comes from config (for example the video duration plus a buffer, or a fixed few hours). Renewal is the player's job, through Main.
-- Keep `POST /internal/v1/playback-sessions` and `download-sessions` only as fallbacks. They use the same signer.
+**Architectural decisions** (ADR 023, docs/delivery.md)
+- **Token v1**, a small spec owned by Streaming (ADR 023 §1) with shared test vectors (`docs/delivery-token-vectors.json`) used by Streaming's tests, the Worker's tests and Main's team:
+  - `v1.{base64url(JSON claims)}.{base64url(HMAC-SHA256 over "v1." + claimsPart)}`
+  - claims `aid`, `scp` (`play` | `view` | `download`), `pv` (required for play), `exp`, `kid`, optional `sid` (a random session id only Main can map to a user). **No user id.**
+- **URL scheme:**
+  - play: `/play/{assetId}/v{profileVersion}/{token}/{path}` → `outputs/{assetId}/v{pv}/{path}` (playlists, segments, thumbnails)
+  - view: `/view/{assetId}/{token}/{path}` → `outputs/{assetId}/{path}` (an image, its variants, a video's poster; inline)
+  - download: `/download/{assetId}/{token}/{displayFileName}` → `outputs/{assetId}/file` (attachment)
+  - the token's `aid` (and `pv`) must match the path; anything else 403. Relative playlist URIs from Task 10 carry the token to every segment.
+  - **cache key = the path without the token** (and without the download name)
+  - **the delivered file of a document, file or image has one fixed key, `outputs/{assetId}/file`**, so the edge finds it from the asset id; earlier files are moved once (`npm run storage:relocate`)
+- **Keys:** one delivery key set per environment, separate from the other keys. Main and Streaming sign with one current `kid`; the edge verifies with current + previous (a Worker secret). Rotation: add to the edge → switch signers → remove after 24 h.
+- **Lifetimes (config):** play = duration + 1 h (1–6 h), view 24 h, download 1 h. Edge skew 60 s; the edge refuses tokens expiring more than 24 h ahead. Renewal is the player's job, through Main.
+- **Edge verifier:** a Cloudflare Worker in `edge/cloudflare-worker/` (its own package), on a custom domain:
+  - reads R2 through a binding (private bucket); Cache API with a 1-year edge TTL (immutable objects); `Cache-Control: private` with a modest max-age to the browser
+  - CORS (configured LMS origins; GET, HEAD, OPTIONS; Range allowed; Content-Length and Content-Range exposed; no credentials) and `Content-Disposition` (RFC 6266, UTF-8 `filename*`) added after the cache lookup, never cached
+  - HEAD and Range supported; no purge on deletion
+  - tested in CI with Cloudflare's Vitest integration (workerd/Miniflare); deployed by hand with `wrangler deploy` after a manual staging check
+  - to move to another CDN, re-implement the same small verifier there; Streaming and Main stay unchanged
+- **Fallback endpoints, built now:** `POST /internal/v1/playback-sessions`, `/view-sessions`, `/download-sessions` (internal scope): ready assets only, the same signer, the full URL and expiry.
+- **Revocation:** short lifetimes plus a **deny list by asset id** in Workers KV (each Worker remembers an answer ~60 s). Streaming writes it through an `EdgeDenyList` port (Cloudflare KV adapter, no-op adapter): `POST /internal/v1/admin/assets/{id}/block` (admin scope), and in Task 13 automatically on deletion. Entries expire after the longest token lifetime (24 h). No user-level revocation: Main stops issuing tokens.
 - Optional later: AES-128 HLS encryption with a key endpoint that checks the token and is never cached.
 
 **Done when:** a valid token plays the full video past the time a short token would have expired, a tampered or expired token gets 403, and a second viewer is served from cache (verified by cache headers).
@@ -286,14 +329,16 @@
 
 **Goal:** Nothing is deleted while in use, and nothing is kept forever by accident.
 
-**Architectural decisions**
-- Main calls `attach` when it saves a record that uses an asset and `detach` when it stops. Track a reference count or a flag on `Asset`.
-- **Unattached ready assets** older than N days (config) are deleted automatically.
-- Delete flow: Main requests it, the asset moves to `deleting`, a background job deletes by prefix (originals and outputs) in batches, then the asset becomes `deleted` and an outbox event is sent. The request is idempotent and returns `202`.
-- Refuse to delete an asset that is still attached, unless the request says `force`.
-- Storage lifecycle rules (abort incomplete multipart uploads, optional cold storage for originals) are written as **infrastructure config per provider**, not app code. Document them for R2 and S3.
+**Architectural decisions** (ADR 024, docs/storage-lifecycle.md)
+- **References, not a flag:** `asset_references (assetId, refType, refId)`, unique on all three; `refType`/`refId` are Main's record type and id. `attach`/`detach` are idempotent per record; "attached" = at least one reference. Attach is allowed in every state but `deleting`/`deleted` (409 `ASSET_DELETED`). Detach records `lastDetachedAt`.
+- **Garbage collection** (a maintenance job; config): unattached `ready`/`failed` assets where `max(statusChangedAt, lastDetachedAt)` is older than 7 days, and unattached `expired` assets at once. Each is re-checked under the asset's row lock in the transaction that moves it to `deleting`, so a concurrent attach wins. Dry-run mode (on by default for the first production week); at most 500 per run.
+- **Deleting while processing: cancel, then delete.** Any state but `deleting`/`deleted` may go to `deleting`; nothing leaves `deleting` but `deleted`. Jobs check the status between steps and, while running, every 10 s; FFmpeg gets the abort. The delete job waits until no processing job or task is running (timeout in config, then proceeds). `pending_upload`: the upload is aborted.
+- **Deletion order:** the edge deny list → every object under the asset's prefixes, in batches → in one transaction: child rows (outputs, jobs, references) removed, `deleted`, `asset.deleted` in the outbox. Outbox rows don't cascade from the asset. The asset row stays 90 days as a tombstone (`GET` says `deleted`; `DELETE` again answers the same 202); then it is purged (Task 14).
+- **`force`:** deleting an attached asset needs `force=true` and the `streaming:admin` scope; otherwise 409 `ASSET_ATTACHED` / 403.
+- **Originals under their type:** `originals/{assetType}/{assetId}/source`; the upload session records the key, so older originals keep working until `npm run storage:relocate` moves them.
+- **Storage lifecycle rules** are per-provider config, documented for R2 and S3: abort incomplete multipart uploads after 3 days; `originals/video/` to infrequent access after 30 days (re-encoding from it incurs retrieval fees).
 
-**Done when:** deleting a video removes every object under its prefixes, a repeated delete is a no-op, and a never-attached test asset is collected after the configured time.
+**Done when:** deleting a video removes every object under its prefixes, a repeated delete is a no-op, and a never-attached test asset is collected after the configured time. Also: detach restarts the GC age and a re-attach keeps the asset; an attach racing GC wins; dry run deletes nothing and the cap holds; deleting a processing video cancels its jobs and nothing is left, even from a late job; `asset.deleted` is sent after the child rows are gone; an attached asset needs force and the admin scope.
 
 ---
 
@@ -301,18 +346,15 @@
 
 **Goal:** Self-healing for every gap the event flow can leave.
 
-**Architectural decisions**
-- Scheduled jobs run in the worker on the `maintenance` queue. **Only one instance** runs each job, using a distributed lock (PostgreSQL advisory lock or Redis lock, behind a `LockPort`).
-- Jobs:
-  1. **Expired sessions:** `pending_upload` past TTL → abort multipart (every upload for the key, orphans included), delete the object if any, set `expired`. The use case exists since Task 5 (`ExpireUploadSessions`); this task schedules it.
-  2. **Missed uploads:** only **single-PUT** sessions whose object exists but was never confirmed → `confirmUpload` (the same use case as Tasks 5 and 6). It never completes a multipart upload.
-  3. **Lost jobs:** `queued` or `processing` with no live queue job, or stuck past a timeout → re-enqueue from the last checkpoint. Decide from the DB status, never from Redis: a job id that failed is still held by Redis for its retention, so the same id can't be re-added; create a new `ProcessingJob` instead (ADR 018).
-  4. **Stalled outbox:** pending events older than a threshold → hand back to the dispatcher.
-  5. **Orphan objects:** objects under `originals/` with no asset row → delete after a grace period.
-  6. **Temp disk:** clean the worker workspace.
-- Every job is safe to run at any time, and the intervals come from config.
+**Architectural decisions** (ADR 025, docs/maintenance.md)
+- **A timer per job in every worker** (`@nestjs/schedule`), each interval ± 10 % jitter; **not** BullMQ repeatable jobs (their schedule lives in Redis). **One runner per job** through a lease in PostgreSQL (`LockPort`; table `maintenance_leases`: claimed with a conditional UPDATE when free or expired, renewed while running, released with the run's result). The winner runs the work directly. Deletion jobs stay on the `maintenance` queue.
+- **Jobs** (intervals in config): expired sessions, missed single-PUT uploads, lost work and the stalled-outbox alert every 5 min; GC and the temp-disk sweep (every worker, its own disk) hourly; orphan sweep and purges daily.
+- **Lost work** (decided from the DB; Redis asked only whether a job is live): queued 5 min with no live queue job; processing with no progress for 15 min (video 30) and nothing live; deleting 15 min with no live delete job. A NEW `ProcessingJob` replaces a lost one, inheriting its completed checkpoints and a video's finished renditions, so work resumes. After 3 recoveries: `PROCESSING_LOST`; the admin retry (now implemented) starts it again.
+- **Missed uploads:** open single-PUT sessions older than 10 min and younger than their TTL: HEAD, then `confirmUpload`; at most 200 per run. Multipart sessions are never completed; they expire.
+- **Orphan objects:** storage listed by asset folder (delimiter listing of `originals/{type}/` and `outputs/`); a folder is orphaned when its asset has no row or is deleted/expired and its newest object is older than 24 h. Both buckets; dry run and a per-run cap. Old version folders are left (future work).
+- **Purges** in batches of 5,000: idempotency records 24 h, inbox messages 7 d, sent events 30 d, dead events 90 d, tombstones 90 d. No export.
 
-**Done when:** flushing Redis mid-processing still ends with every asset reaching a final state, and every job's behaviour is covered by integration tests.
+**Done when:** flushing Redis mid-processing still ends with every asset reaching a final state, and every job's behaviour is covered by integration tests. Also: the timers keep firing after a flush; two instances never run a job at once, and a crashed lease holder is taken over; a re-enqueued video resumes from its finished renditions; 3 lost re-enqueues end in `PROCESSING_LOST`.
 
 ---
 

@@ -57,6 +57,23 @@ export class PrismaUploadSessionRepository extends UploadSessionRepository {
     return rows.map((row) => toDomain(row)!);
   }
 
+  async listOpenSingleCreatedBetween(input: {
+    createdAfter: Date;
+    createdBefore: Date;
+    limit: number;
+  }): Promise<UploadSession[]> {
+    const rows = await this.prisma.db.uploadSession.findMany({
+      where: {
+        state: 'open',
+        mode: 'single',
+        createdAt: { gte: input.createdAfter, lt: input.createdBefore },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: input.limit,
+    });
+    return rows.map((row) => toDomain(row)!);
+  }
+
   async create(session: UploadSession): Promise<void> {
     const p = session.toProps();
     try {

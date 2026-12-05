@@ -33,7 +33,7 @@ export class ImageVariantsStep implements PipelineStep {
     private readonly clock: Clock,
   ) {}
 
-  async run({ asset, run }: StepContext): Promise<StepCommit | void> {
+  async run({ asset, session, run }: StepContext): Promise<StepCommit | void> {
     const variants = this.settings.imageVariants;
     if (!variants.enabled) return;
     const displayedWidth = Number(asset.metadata.width);
@@ -41,9 +41,7 @@ export class ImageVariantsStep implements PipelineStep {
     if (widths.length === 0) return;
 
     // Images are at most UPLOAD_IMAGE_MAX_SIZE (50 MiB by default): decoding needs it all.
-    const stream = await this.storage.getObjectStream(
-      ObjectKeys.original(asset.id),
-    );
+    const stream = await this.storage.getObjectStream(session.original);
     const chunks: Buffer[] = [];
     for await (const chunk of stream)
       chunks.push(Buffer.from(chunk as Uint8Array));
@@ -57,7 +55,8 @@ export class ImageVariantsStep implements PipelineStep {
         quality: variants.quality,
         maxPixels: this.settings.imageMaxPixels,
       });
-      const location = ObjectKeys.imageVariant(asset.id, `w${width}`, 'webp');
+      const name = `w${width}`;
+      const location = ObjectKeys.imageVariant(asset.id, name, 'webp');
       await this.storage.putObject({
         ...location,
         body: image.data,
@@ -70,6 +69,7 @@ export class ImageVariantsStep implements PipelineStep {
         objectKey: location.key,
         profileVersion: null,
         metadata: {
+          name,
           contentType: 'image/webp',
           width: image.width,
           height: image.height,

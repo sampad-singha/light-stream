@@ -11,6 +11,7 @@ import {
   type JwtClaims,
 } from '@nestjs/authentication';
 import { Clock } from '../../../common/clock/clock.js';
+import { parseScopeClaim } from '../../../common/http/require-scope.decorator.js';
 import type { Env } from '../../../config/env.schema.js';
 import type {
   ServicePrincipal,
@@ -28,6 +29,7 @@ const BEARER = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)$/;
  * Authenticates Main's `Authorization: Bearer <jwt>` (ADR 014): EdDSA only, key chosen by
  * `kid` among the configured public keys (current and previous), exact `iss`, `aud` and
  * `sub`, `exp`/`iat` within the clock skew, and a lifetime no longer than configured.
+ * The `scope` claim is read into the principal; `ServiceScopeGuard` checks it per route.
  *
  * One provider in `@nestjs/authentication`'s chain: an mTLS provider (identity forwarded by
  * the ingress) can be registered beside it later without touching routes or guards.
@@ -132,7 +134,12 @@ export class ServiceTokenProvider extends AuthenticationProvider<
     }
 
     return {
-      user: { subject: claims.sub, keyId },
+      // Scopes are checked per route by `ServiceScopeGuard` (403), not here (401).
+      user: {
+        subject: claims.sub,
+        keyId,
+        scopes: parseScopeClaim(claims.scope),
+      },
       session: {
         keyId,
         issuedAt: new Date(issuedAt * 1000),

@@ -1,6 +1,7 @@
 # 018 — Job queue: BullMQ behind a port, retries, timeouts and dead workers
 
-- Status: accepted
+- Status: accepted; amended by ADR 025 (Task 14): the lost-job reconciler replaces a lost job with a
+  new `ProcessingJob` that inherits its completed steps and finished renditions
 - Date: 2026-12-01
 - Task: 7 (plan Task 7, README §5.2 and §12)
 - Builds on: ADR 008 (transactions and outbox), ADR 016 (`ConfirmUpload`)
@@ -25,9 +26,10 @@ The adapter is **BullMQ 6.7** on `REDIS_URL` (`src/lib/jobs/`, global `JobsModul
 by both runtimes). It is chosen by code, not config: no other adapter exists yet. SQS or
 pg-boss would implement the same three ports.
 
-**Queues:** `video`, `document`, `image` and `maintenance`. The `webhooks` queue and its own
-retry policy come in Task 11. Each pipeline maps to a queue (`PIPELINE_QUEUES`); generic
-files run on `document`, since they only get validated.
+**Queues:** `video`, `document`, `image` and `maintenance`. Each pipeline maps to a queue
+(`PIPELINE_QUEUES`); generic files run on `document`, since they only get validated.
+Webhooks have no queue: the worker's dispatcher polls the outbox table, which is the only
+copy of an undelivered event (amended by ADR 022, which dropped the planned `webhooks` queue).
 
 ## 2. Job ids
 

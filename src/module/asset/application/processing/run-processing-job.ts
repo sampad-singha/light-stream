@@ -5,7 +5,9 @@ import type { JobRun } from '../../../../common/jobs/job-queue.port.js';
 import { TransactionRunner } from '../../../../common/transaction/transaction-runner.js';
 import { AssetRepository } from '../ports/asset.repository.js';
 import { ProcessingJobRepository } from '../ports/processing-job.repository.js';
+import { JobDeferral } from '../../../../common/jobs/job-errors.js';
 import { PipelineHandlers } from './pipeline-handlers.js';
+import { PipelineSettings } from './pipeline-settings.js';
 import { isPipeline } from './processing-queues.js';
 
 /** The job names a pipeline the worker has no handler for. A deployment error, not the file's. */
@@ -37,6 +39,7 @@ export class RunProcessingJob {
     private readonly jobs: ProcessingJobRepository,
     private readonly assets: AssetRepository,
     private readonly handlers: PipelineHandlers,
+    private readonly settings: PipelineSettings,
     private readonly transaction: TransactionRunner,
     private readonly clock: Clock,
   ) {}
@@ -46,8 +49,13 @@ export class RunProcessingJob {
     const handler = isPipeline(pipeline)
       ? this.handlers.get(pipeline)
       : undefined;
-    if (!isPipeline(pipeline) || !handler) {
-      throw new PipelineNotAvailableError(pipeline);
+    if (!isPipeline(pipeline)) throw new PipelineNotAvailableError(pipeline);
+    if (!handler) {
+      // Switched off (PIPELINE_*_ENABLED): the job waits, no attempt used (ADR 021).
+      throw new JobDeferral(
+        this.settings.disabledRecheckMs,
+        `the ${pipeline} pipeline is switched off`,
+      );
     }
 
     const assetId = await this.start(run.id);

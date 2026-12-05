@@ -28,6 +28,26 @@ export class PrismaProcessingJobRepository extends ProcessingJobRepository {
     return rows.map(toDomain);
   }
 
+  async countRunningWork(assetId: string): Promise<number> {
+    const [jobs, tasks] = await Promise.all([
+      this.prisma.db.processingJob.count({
+        where: { assetId, status: 'running' },
+      }),
+      this.prisma.db.processingTask.count({
+        where: { status: 'running', processingJob: { assetId } },
+      }),
+    ]);
+    return jobs + tasks;
+  }
+
+  async deleteByAsset(assetId: string): Promise<number> {
+    // Tasks go with their job (ON DELETE CASCADE).
+    const { count } = await this.prisma.db.processingJob.deleteMany({
+      where: { assetId },
+    });
+    return count;
+  }
+
   async create(job: ProcessingJob): Promise<void> {
     const p = job.toProps();
     await this.prisma.db.processingJob.create({
@@ -60,6 +80,7 @@ function mutableFields(job: ProcessingJob) {
     })),
     progress: p.progress,
     errorCode: p.errorCode,
+    recoveryCount: p.recoveryCount,
     startedAt: p.startedAt,
     finishedAt: p.finishedAt,
     updatedAt: p.updatedAt,
@@ -84,6 +105,7 @@ function toDomain(row: ProcessingJobRow): ProcessingJob {
     checkpoints: toCheckpoints(row.checkpoints),
     progress: row.progress,
     errorCode: row.errorCode,
+    recoveryCount: row.recoveryCount,
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
     createdAt: row.createdAt,

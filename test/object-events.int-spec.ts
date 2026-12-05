@@ -15,13 +15,13 @@ import {
   type CreatedUpload,
 } from '../src/module/asset/application/uploads/create-upload.js';
 import { UploadUrls } from '../src/module/asset/application/uploads/upload-urls.js';
-import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import {
   ObjectEventConsumer,
   ObjectEventConsumerSettings,
 } from '../src/module/asset/interfaces/events/object-event.consumer.js';
 import { ApiModule } from '../src/runtime/api.module.js';
 import { WorkerModule } from '../src/runtime/worker.module.js';
+import { deleteOriginals, originalOf } from './support/originals.js';
 import { resetDatabase } from './support/database.js';
 import { FakeObjectEventSource } from './support/fake-object-event-source.js';
 
@@ -101,8 +101,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
     for (const { id } of await prisma.asset.findMany({
       select: { id: true },
     })) {
-      await storage.abortAllMultipartUploads(ObjectKeys.original(id));
-      await storage.deletePrefix(ObjectKeys.originalsPrefix(id));
+      await deleteOriginals(storage, id);
     }
   });
 
@@ -125,7 +124,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
       throw new Error('expected single');
     const { url, headers } = created.instructions.put;
     await put(url, PDF, { ...headers });
-    return { ...created, key: ObjectKeys.original(created.assetId).key };
+    return { ...created, key: (await originalOf(prisma, created.assetId)).key };
   }
 
   const state = async (assetId: string) => ({
@@ -156,7 +155,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
     expect(await state(upload.assetId)).toEqual({
       status: 'queued',
       jobs: 1,
-      events: ['asset.uploaded', 'asset.queued'],
+      events: ['asset.uploaded'],
     });
     expect(source.pending).toBe(0);
     expect((await inboxRow(messageId))?.processedAt).toEqual(expect.any(Date));
@@ -207,7 +206,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
     expect(await state(upload.assetId)).toEqual({
       status: 'queued',
       jobs: 1,
-      events: ['asset.uploaded', 'asset.queued'],
+      events: ['asset.uploaded'],
     });
   });
 
@@ -250,7 +249,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
 
   it('acknowledges an event the use case refuses for good (size mismatch)', async () => {
     const created = await newPdfUpload();
-    const key = ObjectKeys.original(created.assetId);
+    const key = await originalOf(prisma, created.assetId);
     await storage.putObject({
       ...key,
       body: Buffer.concat([PDF, Buffer.from('more')]),
@@ -327,7 +326,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
       );
     }
     // The complete call's storage step succeeded, then the process died before ConfirmUpload.
-    const location = ObjectKeys.original(created.assetId);
+    const location = await originalOf(prisma, created.assetId);
     const session = await prisma.uploadSession.findUniqueOrThrow({
       where: { id: created.uploadId },
     });
@@ -350,7 +349,7 @@ describe('Object events (worker, fake source, MinIO)', () => {
     expect(await state(created.assetId)).toEqual({
       status: 'queued',
       jobs: 1,
-      events: ['asset.uploaded', 'asset.queued'],
+      events: ['asset.uploaded'],
     });
   });
 

@@ -132,9 +132,14 @@ through the worker). The copy carries `detectedContentType` and immutable cachin
 
 | Asset | Output kind | Key |
 |---|---|---|
-| document | `document` | `outputs/{assetId}/file/{name}` |
-| file | `file` (new) | `outputs/{assetId}/file/{name}` |
-| image | `image_original` (new) | `outputs/{assetId}/images/original.{ext}` |
+| document | `document` | `outputs/{assetId}/file` |
+| file | `file` (new) | `outputs/{assetId}/file` |
+| image | `image_original` (new) | `outputs/{assetId}/file` |
+
+> **Amended by ADR 023 (Task 12):** these were `outputs/{assetId}/file/{name}` (the name's
+> extension following the real type) and `outputs/{assetId}/images/original.{ext}`. One fixed
+> key lets the edge verifier find the file from the asset id; the download name, with the real
+> type's extension, now comes from the URL. Existing files: `npm run storage:relocate`.
 
 A single CopyObject copies at most 5 GiB. So `UPLOAD_DOCUMENT_MAX_SIZE`,
 `UPLOAD_IMAGE_MAX_SIZE` and `UPLOAD_FILE_MAX_SIZE` are capped at 5 GiB, and the config

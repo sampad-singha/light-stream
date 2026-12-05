@@ -21,6 +21,7 @@ Claims:
 | `sub` | `main-app` | exact match (`SERVICE_AUTH_SUBJECT`) |
 | `iat` | issue time, seconds | required; at most 30 s in the future, at most 5 min (+30 s) old |
 | `exp` | `iat + 300` | required; rejected 30 s after it passes |
+| `scope` | `streaming:internal` (space-separated list) | per route, after the checks above; see [Scopes](#scopes) |
 
 Further rules:
 - `exp − iat` may be at most `SERVICE_AUTH_TOKEN_MAX_LIFETIME_SECONDS` (300).
@@ -37,6 +38,37 @@ Send it as `Authorization: Bearer <token>`. A rejected token gets `401` with
 | `MISSING_CREDENTIALS` | no `Authorization` header | send one |
 | `SERVICE_TOKEN_EXPIRED` | `exp` passed (beyond the skew) | sign a new token, retry |
 | `SERVICE_TOKEN_INVALID` | anything else; `message` says what | fix the signer or config, don't retry blindly |
+
+## Scopes
+
+The `scope` claim says what a token may do (ADR 022 §7). It is a space-separated string, as
+in OAuth (`"streaming:internal streaming:admin"`).
+
+| Routes | Need |
+|---|---|
+| every `/internal/v1/…` route | `streaming:internal` |
+| every `/internal/v1/admin/…` route (e.g. `POST admin/events/replay`), and `POST assets/{id}/retry` | `streaming:admin` instead |
+| health probes (`/health/…`) | nothing: public |
+
+- One scope doesn't include the other: an admin-only token can't call internal routes. A
+  caller that needs both gets both in one claim.
+- **Main mints admin-scoped tokens only on its admin backend paths**, never in the code that
+  serves ordinary course traffic.
+- A token without the needed scope is authenticated first (a bad token is still `401`), then
+  gets `403`:
+
+  ```http
+  HTTP/1.1 403 Forbidden
+  WWW-Authenticate: Bearer realm="streaming-internal", error="insufficient_scope", scope="streaming:admin"
+
+  { "errorCode": "INSUFFICIENT_SCOPE", "message": "…", "correlationId": "…",
+    "details": { "requiredScopes": ["streaming:admin"] } }
+  ```
+
+  Don't retry it: fix the token.
+- Code: a route or controller declares `@RequireScope(SERVICE_SCOPES.admin)`
+  (src/common/http/require-scope.decorator.ts); an `/admin` path needs `streaming:admin`
+  whatever it declares. `ServiceScopeGuard` checks it, after the authentication guard.
 
 ## Configuration (Streaming)
 
@@ -61,6 +93,7 @@ Public keys aren't secrets, but treat the config as you would any other.
 npm run keys:generate        # Ed25519 keypair; sets SERVICE_AUTH_CURRENT_* in .env
 TOKEN=$(npm run -s token:dev)
 curl -H "Authorization: Bearer $TOKEN" localhost:3000/internal/v1/openapi.json
+ADMIN=$(npm run -s token:dev -- --admin)   # scope "streaming:internal streaming:admin"
 ```
 
 - Private keys are written to `.keys/service-auth/<kid>.private.pem`. That folder is

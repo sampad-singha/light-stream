@@ -30,6 +30,8 @@ export interface RenditionSpec {
 /** What the audio task's `spec` holds. */
 export interface AudioSpec {
   profileVersion: number;
+  /** Absent on tasks planned before Task 10: the profile's. */
+  segmentSeconds?: number;
   encoding: AudioEncoding;
 }
 
@@ -42,6 +44,10 @@ export interface AudioSpec {
  * The task rows are committed before the queue sees the jobs, so a child never starts
  * without its row. Both writes are idempotent (same ids), so a retry of this step only
  * repeats them; the checkpoint commits last.
+ *
+ * A job that replaces a lost one already has the lost job's finished renditions (ADR 025):
+ * only the tasks not yet succeeded become child jobs, so the work resumes. With none left,
+ * the finalize job runs at once.
  */
 @Injectable()
 export class TranscodingStep implements PipelineStep {
@@ -105,6 +111,7 @@ export class TranscodingStep implements PipelineStep {
           weight: 0,
           spec: {
             profileVersion: profile.version,
+            segmentSeconds: profile.segmentSeconds,
             encoding: profile.audio,
           } satisfies AudioSpec,
           at: now,
@@ -113,6 +120,11 @@ export class TranscodingStep implements PipelineStep {
     }
 
     await this.tasks.addMany(tasks);
+    // Inherited renditions are succeeded already (same ids): only the rest are run.
+    const toRun = (await this.tasks.listByJob(run.jobId)).filter(
+      (task) => task.status !== 'succeeded',
+    );
+    const inherited = tasks.length - toRun.length;
     const timeoutMs = transcodeTimeoutMs(
       source.durationSeconds,
       this.settings.timeout,
@@ -124,8 +136,10 @@ export class TranscodingStep implements PipelineStep {
         id: finalizeJobId(run.jobId),
         type: VIDEO_JOB_TYPES.finalize,
         payload,
+        // It downloads the lowest rendition and decodes it for thumbnails: as long as a child.
+        timeoutMs,
       },
-      children: tasks.map((task) => ({
+      children: toRun.map((task) => ({
         queue: 'video',
         id: task.id,
         type:
@@ -137,7 +151,7 @@ export class TranscodingStep implements PipelineStep {
       })),
     });
     this.logger.log(
-      `Asset ${asset.id}: ${tasks.map((t) => t.name).join(', ')} with profile v${profile.version} at ${frameRate} fps${toneMapFrom ? ', tone-mapped from HDR' : ''}`,
+      `Asset ${asset.id}: ${tasks.map((t) => t.name).join(', ')} with profile v${profile.version} at ${frameRate} fps${toneMapFrom ? ', tone-mapped from HDR' : ''}${inherited > 0 ? `; ${inherited} already done, ${toRun.map((t) => t.name).join(', ') || 'none'} to encode` : ''}`,
     );
     return (fresh) =>
       fresh.useProfileVersion(profile.version, this.clock.now());

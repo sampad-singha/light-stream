@@ -22,6 +22,27 @@ export function parseDuration(value: string): number | null {
   return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
 }
 
+/**
+ * An env var holding a comma-separated list of durations (`10s,30s,1m`); parsed to
+ * milliseconds, in order.
+ */
+export const durationList = z.string().transform((value, ctx) => {
+  const items = value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const parsed = items.map(parseDuration);
+  if (items.length === 0 || parsed.some((ms) => ms === null)) {
+    ctx.addIssue({
+      code: 'custom',
+      message:
+        'must be a comma-separated list of positive durations with a unit (e.g. 10s,30s,1m)',
+    });
+    return z.NEVER;
+  }
+  return parsed as number[];
+});
+
 /** An env var holding a positive duration with a unit (ms, s, m, h, d); parsed to milliseconds. */
 export const duration = z.string().transform((value, ctx) => {
   const ms = parseDuration(value);

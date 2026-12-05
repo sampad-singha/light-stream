@@ -12,6 +12,11 @@ export const STEPS = {
   transcoding: 'transcoding',
   /** Video, in the finalize job: the renditions' facts, once all are done. */
   renditionsRecorded: 'renditions_recorded',
+  /** Video, in the finalize job: the master playlist and the playable outputs (ADR 021). */
+  masterPlaylist: 'master_playlist',
+  poster: 'poster',
+  /** The thumbnail sheets and their WebVTT index. */
+  thumbnails: 'thumbnails',
   publishing: 'publishing',
   finalizing: 'finalizing',
 } as const;
