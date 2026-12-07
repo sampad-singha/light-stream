@@ -22,7 +22,9 @@ import {
 } from '../../common/jobs/job-queue.port.js';
 import { retryDelayMs } from '../../common/jobs/retry-backoff.js';
 import { runAbortable } from '../../common/jobs/run-abortable.js';
-import { TIMEOUT_KEY } from './bullmq-job-queue.js';
+import { RequestContext } from '../../common/request-context/request-context.js';
+import { carrierFrom, Tracing } from '../../common/telemetry/tracing.port.js';
+import { CORRELATION_KEY, TIMEOUT_KEY, TRACE_KEY } from './bullmq-job-queue.js';
 import { JobQueueSettings } from './job-queue-settings.js';
 
 /** BullMQ's own reason when it fails a job taken over from dead workers too often. */
@@ -33,12 +35,20 @@ const STALLED_LIMIT = 'job stalled more than allowable limit';
 export class BullMqJobWorkers extends JobWorkers implements OnModuleDestroy {
   private readonly consumptions = new Set<BullMqConsumption>();
 
-  constructor(private readonly settings: JobQueueSettings) {
+  constructor(
+    private readonly settings: JobQueueSettings,
+    private readonly tracing: Tracing,
+  ) {
     super();
   }
 
   consume(queue: JobQueueName, consumer: JobConsumer): JobConsumption {
-    const consumption = new BullMqConsumption(queue, consumer, this.settings);
+    const consumption = new BullMqConsumption(
+      queue,
+      consumer,
+      this.settings,
+      this.tracing,
+    );
     this.consumptions.add(consumption);
     return {
       close: async () => {
@@ -67,7 +77,9 @@ export class BullMqJobWorkers extends JobWorkers implements OnModuleDestroy {
  *   updated first;
  * - gives up on a job interrupted more than `maxStalledCount` times, database first too;
  * - on shutdown, lets running jobs finish within the grace, then stops them and puts them
- *   back in the queue without using an attempt.
+ *   back in the queue without using an attempt;
+ * - runs each attempt in a consumer span continuing the enqueuer's trace, with the job's
+ *   correlation id, asset id and job id in the request context, for its logs (ADR 026).
  */
 class BullMqConsumption {
   private readonly logger: Logger;
@@ -82,6 +94,7 @@ class BullMqConsumption {
     private readonly queue: JobQueueName,
     private readonly consumer: JobConsumer,
     private readonly settings: JobQueueSettings,
+    private readonly tracing: Tracing,
   ) {
     this.logger = new Logger(`JobWorker:${queue}`);
     const policy = settings.queues[queue];
@@ -130,7 +143,26 @@ class BullMqConsumption {
     return this.closing;
   }
 
-  private async process(
+  /** One attempt, in the job's own request context (logs: correlationId, assetId, jobId). */
+  private process(
+    job: Job,
+    token: string | undefined,
+    cancel: AbortSignal | undefined,
+  ): Promise<void> {
+    const data = (job.data ?? {}) as Record<string, unknown>;
+    const correlationId = data[CORRELATION_KEY];
+    const assetId = data.assetId;
+    return RequestContext.run(
+      {
+        ...(typeof correlationId === 'string' ? { correlationId } : {}),
+        ...(typeof assetId === 'string' ? { assetId } : {}),
+        jobId: job.id!,
+      },
+      () => this.attempt(job, token, cancel),
+    );
+  }
+
+  private async attempt(
     job: Job,
     token: string | undefined,
     cancel: AbortSignal | undefined,
@@ -144,18 +176,20 @@ class BullMqConsumption {
     }
 
     try {
-      await runAbortable((signal) => this.consumer.run({ ...info, signal }), {
-        timeoutMs:
-          ownTimeout(job) ?? this.settings.queues[this.queue].timeoutMs,
-        graceMs: this.settings.abortGraceMs,
-        signals: cancel
-          ? [this.shutdown.signal, cancel]
-          : [this.shutdown.signal],
-        onAbandoned: (reason) =>
-          this.logger.error(
-            `Job ${job.id} did not stop within ${this.settings.abortGraceMs} ms of being aborted (${describe(reason)}); it may still be running`,
-          ),
-      });
+      await this.inConsumerSpan(job, info, () =>
+        runAbortable((signal) => this.consumer.run({ ...info, signal }), {
+          timeoutMs:
+            ownTimeout(job) ?? this.settings.queues[this.queue].timeoutMs,
+          graceMs: this.settings.abortGraceMs,
+          signals: cancel
+            ? [this.shutdown.signal, cancel]
+            : [this.shutdown.signal],
+          onAbandoned: (reason) =>
+            this.logger.error(
+              `Job ${job.id} did not stop within ${this.settings.abortGraceMs} ms of being aborted (${describe(reason)}); it may still be running`,
+            ),
+        }),
+      );
     } catch (error) {
       if (error instanceof JobDeferral && token) {
         // Not now (e.g. not enough disk): back in the queue after the delay, attempt unused.
@@ -188,6 +222,55 @@ class BullMqConsumption {
       if (permanent) throw new UnrecoverableError(describe(error));
       throw error;
     }
+  }
+
+  /**
+   * Runs the attempt in a consumer span whose parent is the enqueuer's context (the job's
+   * `_trace`). A deferral or a shutdown hand-back ends the span without an error.
+   */
+  private async inConsumerSpan(
+    job: Job,
+    info: JobInfo,
+    work: () => Promise<void>,
+  ): Promise<void> {
+    const outcome = await this.tracing.inSpan(
+      `process ${this.queue} ${job.name}`,
+      {
+        kind: 'consumer',
+        parent:
+          carrierFrom(
+            (job.data as Record<string, unknown> | undefined)?.[TRACE_KEY],
+          ) ?? null,
+        attributes: {
+          'messaging.system': 'bullmq',
+          'messaging.destination.name': this.queue,
+          'messaging.message.id': info.id,
+          'job.type': info.type,
+          'job.attempt': info.attempt,
+          'asset.id':
+            typeof info.payload.assetId === 'string'
+              ? info.payload.assetId
+              : undefined,
+        },
+      },
+      async (span) => {
+        try {
+          await work();
+          return undefined;
+        } catch (error) {
+          if (error instanceof JobDeferral) {
+            span.setAttribute('job.outcome', 'deferred');
+            return { error };
+          }
+          if (error instanceof WorkerShutdownError) {
+            span.setAttribute('job.outcome', 'released');
+            return { error };
+          }
+          throw error;
+        }
+      },
+    );
+    if (outcome) throw outcome.error;
   }
 
   /** Tells the consumer about a failed attempt. Never throws: BullMQ still records it. */
@@ -246,10 +329,12 @@ class BullMqConsumption {
 
 /** The job's data without the adapter's own keys. */
 function payloadOf(job: Job): JobPayload {
-  const { [TIMEOUT_KEY]: _timeout, ...payload } = (job.data ?? {}) as Record<
-    string,
-    unknown
-  >;
+  const {
+    [TIMEOUT_KEY]: _timeout,
+    [TRACE_KEY]: _trace,
+    [CORRELATION_KEY]: _correlationId,
+    ...payload
+  } = (job.data ?? {}) as Record<string, unknown>;
   return payload;
 }
 

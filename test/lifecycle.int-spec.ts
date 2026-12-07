@@ -40,7 +40,7 @@ import type { AssetType } from '../src/module/asset/domain/asset-status.js';
 import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { pipelineSettingsFromEnv } from '../src/module/asset/infrastructure/pipeline-settings.from-env.js';
 import { videoSettingsFromEnv } from '../src/module/asset/infrastructure/video-settings.from-env.js';
-import { MaintenanceJobConsumer } from '../src/module/asset/interfaces/jobs/maintenance-job.consumer.js';
+import { MaintenanceJobConsumer } from '../src/module/maintenance/interfaces/maintenance-job.consumer.js';
 import { ProcessingJobConsumer } from '../src/module/asset/interfaces/jobs/processing-job.consumer.js';
 import { DeliverOutboxBatch } from '../src/module/outbox/application/deliver-outbox-batch.js';
 import { WorkerModule } from '../src/runtime/worker.module.js';

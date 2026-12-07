@@ -1,6 +1,8 @@
 import { Logger } from '@nestjs/common';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import { LockPort } from '../../../common/locks/lock.port.js';
+import { NoopMetrics } from '../../../common/telemetry/metrics.port.js';
+import { NoopTracing } from '../../../common/telemetry/tracing.port.js';
 import type {
   MaintenanceSchedulerSettings,
   MaintenanceTask,
@@ -46,6 +48,9 @@ class MemoryLock extends LockPort {
     lease.until = Date.now() + input.leaseMs;
     return Promise.resolve(true);
   }
+  inspect() {
+    return Promise.resolve([]);
+  }
   release(input: { name: string; owner: string; result: string }) {
     const lease = this.leases.get(input.name);
     if (lease?.owner === input.owner) {
@@ -68,6 +73,8 @@ function setup(list: MaintenanceTask[], lock = new MemoryLock()) {
     lock,
     settings,
     new SchedulerRegistry(),
+    new NoopMetrics(),
+    new NoopTracing(),
   );
   return { scheduler, lock };
 }

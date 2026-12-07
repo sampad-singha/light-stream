@@ -17,6 +17,8 @@ export type ProcessingJobStatus = (typeof PROCESSING_JOB_STATUSES)[number];
 
 export interface Checkpoint {
   step: string;
+  /** When the attempt that completed it started the step (absent before Task 15). */
+  startedAt?: Date;
   completedAt: Date;
 }
 
@@ -163,12 +165,15 @@ export class ProcessingJob {
   }
 
   /** Idempotent: checkpointing a step twice keeps the first record. */
-  completeStep(step: string, at: Date): void {
+  completeStep(step: string, at: Date, startedAt?: Date): void {
     this.assertRunning('running');
     if (this.isStepDone(step)) return;
+    const checkpoint: Checkpoint = startedAt
+      ? { step, startedAt, completedAt: at }
+      : { step, completedAt: at };
     this.props = {
       ...this.props,
-      checkpoints: [...this.props.checkpoints, { step, completedAt: at }],
+      checkpoints: [...this.props.checkpoints, checkpoint],
       updatedAt: at,
     };
   }

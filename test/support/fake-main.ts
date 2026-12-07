@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import {
   createServer,
   type IncomingHttpHeaders,
+  type IncomingMessage,
   type Server,
   type ServerResponse,
 } from 'node:http';
@@ -29,10 +30,18 @@ export interface FakeAnswer {
   delayMs?: number;
 }
 
+/** Any other request to the fake Main (the E2E suite's LMS routes); true when answered. */
+export type FakeMainRoute = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  rawBody: string,
+) => Promise<boolean>;
+
 /**
  * Main's webhook endpoint for tests: verifies each request as docs/webhooks.md tells Main
  * to (raw body, current + previous key ids, 5 min drift) and answers 401 when that fails.
- * Otherwise it answers what `answer` says (204 by default).
+ * Otherwise it answers what `answer` says (204 by default). Requests outside
+ * `/webhooks/` go to `route` (404 without one).
  */
 export class FakeMain {
   readonly received: ReceivedWebhook[] = [];
@@ -42,8 +51,16 @@ export class FakeMain {
   /** Requests being answered now, per event id (to catch concurrent duplicates). */
   readonly inFlight = new Map<string, number>();
   maxInFlightPerEvent = 0;
+  route: FakeMainRoute | undefined;
   private server: Server | undefined;
-  private port = 0;
+  private port: number;
+  private readonly host: string;
+
+  /** Default: 127.0.0.1 and a free port. A fixed port is kept across stop() and start(). */
+  constructor(options: { host?: string; port?: number } = {}) {
+    this.host = options.host ?? '127.0.0.1';
+    this.port = options.port ?? 0;
+  }
 
   get url(): string {
     return `http://127.0.0.1:${this.port}/webhooks/streaming`;
@@ -55,9 +72,23 @@ export class FakeMain {
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
-      req.on('end', () => void this.handle(req.headers, chunks, res));
+      req.on('end', () => {
+        if (req.url?.startsWith('/webhooks/') || !this.route) {
+          void this.handle(req.headers, chunks, res);
+          return;
+        }
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        this.route(req, res, rawBody).then(
+          (answered) => {
+            if (!answered && !res.headersSent) res.writeHead(404).end();
+          },
+          (error: unknown) => {
+            if (!res.headersSent) res.writeHead(500).end(String(error));
+          },
+        );
+      });
     });
-    server.listen(this.port, '127.0.0.1');
+    server.listen(this.port, this.host);
     await once(server, 'listening');
     this.port = (server.address() as AddressInfo).port;
     this.server = server;

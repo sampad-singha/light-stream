@@ -76,6 +76,11 @@ export const envShape = z.object({
   HOST: z.string().min(1).default('0.0.0.0'),
   API_PORT: port.default(3000),
   WORKER_HEALTH_PORT: port.default(3001),
+  /**
+   * The api's health port: `/metrics` is served there, never on API_PORT (ADR 026). 0: any
+   * free port (tests).
+   */
+  API_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(3002),
 
   HEALTH_CHECK_TIMEOUT_MS: positiveMs.default(1000),
   SHUTDOWN_GRACE_MS: z.coerce.number().int().nonnegative().default(2000),
@@ -500,6 +505,35 @@ export const envShape = z.object({
   OUTBOX_STALLED_AFTER: duration.default(5 * MINUTE),
   /** Rows per DELETE in every purge. */
   PURGE_BATCH_SIZE: z.coerce.number().int().min(1).max(100_000).default(5000),
+
+  // Observability (ADR 026): OpenTelemetry traces and metrics, JSON logs.
+  /** `service.version` on logs, traces and metrics. Default: package.json's version; set the image tag. */
+  SERVICE_VERSION: z
+    .string()
+    .regex(/^[\w.+-]{1,64}$/, 'must be 1-64 of A-Z a-z 0-9 _ . + -')
+    .optional(),
+  /** `deployment.environment`: development, staging, production… Default: NODE_ENV. */
+  DEPLOYMENT_ENVIRONMENT: z
+    .string()
+    .regex(/^[a-z0-9-]{1,32}$/, 'must be 1-32 of a-z 0-9 -')
+    .optional(),
+  /**
+   * The OpenTelemetry Collector's OTLP/HTTP base URL (`/v1/traces`, `/v1/metrics` are
+   * appended). Unset: traces are not exported (ids still propagate and reach the logs).
+   */
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.url({ protocol: /^https?$/ }).optional(),
+  /** Share of new traces sampled; a parent's decision wins. Default: 0.1 in production, else 1. */
+  OTEL_TRACES_SAMPLER_RATIO: z.coerce.number().min(0).max(1).optional(),
+  /** `prometheus`: pulled from /metrics on the health port. `otlp`: pushed to the collector. */
+  METRICS_EXPORTER: z.enum(['prometheus', 'otlp']).default('prometheus'),
+  /** How often metrics are pushed with `otlp`. */
+  METRICS_EXPORT_INTERVAL: duration.default(15 * SECOND),
+  /** When set, /metrics needs `Authorization: Bearer <it>`. The port must be network-restricted anyway. */
+  METRICS_BEARER_TOKEN: z.string().min(32).optional(),
+  /** The object-event dead-letter queue: its depth becomes a metric (needs Queues read). */
+  CLOUDFLARE_DLQ_QUEUE_ID: z.string().min(1).optional(),
+  /** How often its depth is read from Cloudflare's metrics API. */
+  CLOUDFLARE_DLQ_POLL_INTERVAL: duration.default(MINUTE),
 });
 
 /**
@@ -507,6 +541,40 @@ export const envShape = z.object({
  * malformed required value stops the process before it serves anything.
  */
 export const envSchema = envShape
+  .superRefine((env, ctx) => {
+    if (
+      env.METRICS_EXPORTER === 'otlp' &&
+      env.OTEL_EXPORTER_OTLP_ENDPOINT === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['OTEL_EXPORTER_OTLP_ENDPOINT'],
+        message: 'is required when METRICS_EXPORTER=otlp',
+      });
+    }
+    if (env.API_HEALTH_PORT !== 0 && env.API_HEALTH_PORT === env.API_PORT) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['API_HEALTH_PORT'],
+        message:
+          'must differ from API_PORT: /metrics is never served on the API port',
+      });
+    }
+    if (env.CLOUDFLARE_DLQ_QUEUE_ID !== undefined) {
+      for (const key of [
+        'CLOUDFLARE_ACCOUNT_ID',
+        'CLOUDFLARE_API_TOKEN',
+      ] as const) {
+        if (env[key] === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [key],
+            message: 'is required when CLOUDFLARE_DLQ_QUEUE_ID is set',
+          });
+        }
+      }
+    }
+  })
   .superRefine((env, ctx) => {
     if (env.OBJECT_EVENTS_SOURCE !== 'cloudflare-queue') return;
     for (const key of [

@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import type { Env } from '../../config/env.schema.js';
 import { AssetModule } from './asset.module.js';
 import { PipelineHandlers } from './application/processing/pipeline-handlers.js';
+import { ProcessingMetrics } from './application/processing/processing-metrics.js';
 import { PipelineRunner } from './application/processing/pipeline-runner.js';
 import { PipelineSettings } from './application/processing/pipeline-settings.js';
 import { ProcessingCancellation } from './application/processing/processing-cancellation.js';
@@ -71,6 +72,7 @@ import {
     ThumbnailsStep,
     PipelineRunner,
     ProcessingCancellation,
+    ProcessingMetrics,
     ProcessingPipelines,
     {
       provide: PipelineHandlers,

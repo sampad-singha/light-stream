@@ -49,11 +49,16 @@ export function attachmentDisposition(fileName: string): string {
 
 /** No paths, control characters or surrounding dots and spaces; at most 200 characters. */
 export function sanitizeFileName(fileName: string): string {
+  // By code point on purpose (a character is never cut in two), and control characters are
+  // exactly what this removes.
+  // oxlint-disable-next-line typescript/no-misused-spread
   const cleaned = [...fileName.normalize('NFC')]
+    // oxlint-disable-next-line no-control-regex
     .map((ch) => (/[\u0000-\u001f\u007f-\u009f/\\]/.test(ch) ? '_' : ch))
     .join('')
     .replace(/\s+/g, ' ')
     .replace(/^[\s.]+|[\s.]+$/g, '');
+  // oxlint-disable-next-line typescript/no-misused-spread
   const limited = [...cleaned].slice(0, MAX_NAME_LENGTH).join('').trim();
   return limited || 'download';
 }

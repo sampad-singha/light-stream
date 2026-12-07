@@ -123,5 +123,6 @@ Pending outbox events are never purged.
 - A Redis flush loses no work: within ~5 min (queued) or 15–30 min (processing) every asset
   continues, and its finished work isn't redone.
 - Operators read each job's last run from `maintenance_leases` and its log line; `ALERT` lines
-  are the alerts until Task 15's metrics.
+  have metrics and alert rules since Task 15 (ADR 026), which also adds run-now and
+  `last_succeeded_at`.
 - GC and the orphan sweep delete nothing until their dry runs are switched off.

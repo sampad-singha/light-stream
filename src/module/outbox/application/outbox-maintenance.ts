@@ -31,7 +31,7 @@ export class CheckStalledOutbox {
     );
     const { count, oldestDueAt } = await this.store.findStalled(dueBefore);
     if (count > 0) {
-      // TODO(Task 15): a metric and an alert rule; until then this log line is the alert.
+      // Metric: streaming_outbox_oldest_due_seconds; rule StreamingOutboxLag (ADR 026).
       this.logger.error(
         `ALERT webhook delivery stalled: ${count} event(s) due since ${oldestDueAt?.toISOString() ?? '?'} and not being sent. Is a worker running the dispatcher (WEBHOOK_URL, WEBHOOK_DISPATCHER_ENABLED)?`,
       );

@@ -5,6 +5,8 @@ import {
   type OutgoingEvent,
   type PublishResult,
 } from '../../../common/events/event-publisher.port.js';
+import { NoopMetrics } from '../../../common/telemetry/metrics.port.js';
+import { NoopTracing } from '../../../common/telemetry/tracing.port.js';
 import type { OutboxEvent } from '../domain/outbox-event.js';
 import { DeliverOutboxBatch } from './deliver-outbox-batch.js';
 import type { OutboxSettings } from './outbox-settings.js';
@@ -39,6 +41,8 @@ function outboxEvent(
     payload: { status: 'uploaded', assetType: 'image' },
     occurredAt: NOW,
     correlationId: null,
+    traceparent: null,
+    tracestate: null,
     attempts: 0,
     deliveryStartedAt: NOW,
     ...overrides,
@@ -81,6 +85,12 @@ class RecordingStore extends OutboxStore {
   }
   replay() {
     return Promise.resolve(0);
+  }
+  stats() {
+    return Promise.resolve({ pending: 0, dead: 0, oldestDueSeconds: 0 });
+  }
+  list() {
+    return Promise.resolve([]);
   }
   recorded(method: string) {
     return this.calls.filter((c) => c.method === method).map((c) => c.input);
@@ -135,6 +145,8 @@ function setup(
     publisher,
     { ...settings, ...overrides },
     clock,
+    new NoopTracing(),
+    new NoopMetrics(),
   );
   const run = (signal = new AbortController().signal) =>
     deliver.execute({ owner: 'worker-a', signal });

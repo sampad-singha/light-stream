@@ -84,6 +84,119 @@ jobs:
         if: failure()
         run: docker compose logs --no-color
 
+  # Supply-chain and secret checks on every PR (ADR 027 §5). The images are scanned in
+  # `images`; the route and response checks run in `test` (security.int-spec.ts) and in
+  # `images` (security.e2e-spec.ts).
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: postgresql://build:build@localhost:5432/build
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the secrets scan reads the whole history
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Dependency audit (fails on high or critical)
+        run: npm audit --audit-level=high
+
+      - name: Dependency audit, edge Worker (fails on high or critical)
+        run: npm audit --audit-level=high --prefix edge/cloudflare-worker
+
+      # Every commit, with the repo's allowlist (.gitleaks.toml: public test vectors only).
+      - name: Secrets scan (gitleaks)
+        run: >-
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1
+          git /repo --config /repo/.gitleaks.toml --redact --verbose
+
+  # The images as they ship: built once, scanned (Trivy), then the PR tier of the E2E suite
+  # runs against them (ADR 027 §1): one document + one ~10 s video, and the response scan.
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      E2E_BUILD: 'false'
+      LOG_LEVEL: warn
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Refreshes the images' OS security updates once a day (Dockerfile, OS_UPDATES_STAMP).
+      - id: stamp
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the api image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: api
+          tags: light-stream-api:e2e
+          load: true
+          build-args: OS_UPDATES_STAMP=${{ steps.stamp.outputs.date }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build the worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: worker
+          tags: light-stream-worker:e2e
+          load: true
+          build-args: OS_UPDATES_STAMP=${{ steps.stamp.outputs.date }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+      # OS packages and npm packages in the images; unfixed findings are reported, not fatal.
+      - name: Image scan, api (Trivy, fails on high or critical)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: light-stream-api:e2e
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Image scan, worker (Trivy, fails on high or critical)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: light-stream-worker:e2e
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - run: npm ci
+        env:
+          DATABASE_URL: postgresql://build:build@localhost:5432/build
+
+      # Only to generate the sample media on the runner (the worker image has its own).
+      - name: Install FFmpeg
+        run: |
+          id=$(docker create mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9)
+          sudo docker cp "$id:/ffmpeg" /usr/local/bin/ffmpeg
+          docker rm "$id"
+
+      - name: E2E, PR tier (smoke + response scan)
+        run: npm run test:e2e:smoke
+
+      - name: Keep the E2E report and container logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-smoke
+          path: test-results/e2e
+          if-no-files-found: ignore
+
   # The delivery edge verifier (ADR 023): its own package, tested in workerd through
   # Cloudflare's Vitest integration (Miniflare: local R2, KV and Cache API). It checks the same
   # token vectors as Streaming (docs/delivery-token-vectors.json, verified by `npm test`).

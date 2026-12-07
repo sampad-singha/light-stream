@@ -76,6 +76,7 @@ function mutableFields(job: ProcessingJob) {
     attempts: p.attempts,
     checkpoints: p.checkpoints.map((c) => ({
       step: c.step,
+      ...(c.startedAt ? { startedAt: c.startedAt.toISOString() } : {}),
       completedAt: c.completedAt.toISOString(),
     })),
     progress: p.progress,
@@ -89,10 +90,15 @@ function mutableFields(job: ProcessingJob) {
 
 function toCheckpoints(value: unknown): Checkpoint[] {
   if (!Array.isArray(value)) return [];
-  return value.map((c: { step: string; completedAt: string }) => ({
-    step: c.step,
-    completedAt: new Date(c.completedAt),
-  }));
+  return value.map(
+    (c: { step: string; startedAt?: string; completedAt: string }) => ({
+      step: c.step,
+      ...(typeof c.startedAt === 'string'
+        ? { startedAt: new Date(c.startedAt) }
+        : {}),
+      completedAt: new Date(c.completedAt),
+    }),
+  );
 }
 
 function toDomain(row: ProcessingJobRow): ProcessingJob {

@@ -73,6 +73,14 @@ npm run typecheck
 
 From the repository root, `npm run test:edge` runs the same tests.
 
+The Worker's rules live in **`edge/shared`** (ADR 027 §2): token verification, the path → object
+mapping per scope, the headers and the request handling (`handleDelivery`). The Worker plugs in
+R2, the Cache API and the KV deny list (`src/index.ts`). The **Node edge stub**
+(`edge/node-stub`) runs the same code against an S3-compatible bucket, without a cache: the E2E
+suite uses it ([e2e.md](e2e.md)), and `npm run edge:stub` serves local playback from the dev
+outputs bucket (set the api's `DELIVERY_BASE_URL=http://localhost:8787`). `npm test` runs the
+shared vectors under Node as well.
+
 ### Configuration (`wrangler.jsonc`, per environment)
 
 | Name | Kind | |
@@ -124,7 +132,9 @@ npx wrangler deploy --env production       # only after the staging check passes
 
 ### Manual check on the staging zone
 
-With a ready video, image and document in staging:
+First the automated part: `npm run test:edge-live` (playback, cache hit, range, expiry and
+renewal, tampering, the deny list; [manual-checks.md](manual-checks.md) §2). Then, with a ready
+video, image and document in staging:
 
 1. **Play** a lecture through Main in Chrome and Safari: it starts, seeks, switches quality.
    In the network panel, every playlist and segment URL has the same token, and the

@@ -1,0 +1,26 @@
+# Local Prometheus (docker compose --profile observability; ADR 026). The api and the worker
+# run on the host: their health ports are scraped through host.docker.internal. In a real
+# deployment, scrape every instance's health port from the monitoring network only.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/alerts/*.yml
+
+scrape_configs:
+  - job_name: streaming-worker
+    static_configs:
+      - targets: ['host.docker.internal:3001'] # WORKER_HEALTH_PORT
+    # With METRICS_BEARER_TOKEN set:
+    # authorization:
+    #   credentials: <the token>
+
+  - job_name: streaming-api
+    static_configs:
+      - targets: ['host.docker.internal:3002'] # API_HEALTH_PORT (never API_PORT)
+
+  # Metrics pushed over OTLP (METRICS_EXPORTER=otlp) and re-exposed by the collector.
+  - job_name: otel-collector
+    static_configs:
+      - targets: ['otel-collector:8889']

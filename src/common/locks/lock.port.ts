@@ -1,3 +1,17 @@
+/** A lease as stored: who holds it, and what its job last did. */
+export interface LeaseState {
+  readonly name: string;
+  readonly owner: string | null;
+  /** Held now (by the store's clock): `leasedUntil` is in the future. */
+  readonly held: boolean;
+  readonly leasedUntil: Date | null;
+  readonly lastStartedAt: Date | null;
+  readonly lastFinishedAt: Date | null;
+  /** The last run that finished without error. */
+  readonly lastSucceededAt: Date | null;
+  readonly lastResult: string | null;
+}
+
 /**
  * Port: leases that let one instance among many run a scheduled job (ADR 025). A lease expires
  * on its own, so a crashed holder blocks nobody for longer than its lease. Times are the
@@ -23,10 +37,17 @@ export abstract class LockPort {
     leaseMs: number;
   }): Promise<boolean>;
 
-  /** Gives the lease back, recording when the run finished and what it reported. */
+  /**
+   * Gives the lease back, recording when the run finished, what it reported and, when it
+   * succeeded, when it last succeeded.
+   */
   abstract release(input: {
     name: string;
     owner: string;
     result: string;
+    succeeded: boolean;
   }): Promise<void>;
+
+  /** Every lease row (jobs that never ran have none). For the admin view and the gauges. */
+  abstract inspect(): Promise<LeaseState[]>;
 }

@@ -36,6 +36,8 @@ export default defineConfig({
       WEBHOOK_DISPATCHER_ENABLED: 'false',
       // Never block assets in a real KV namespace from .env: tests inject their own deny list.
       EDGE_DENY_LIST: 'none',
+      // The api's /metrics server binds any free port, so api apps never clash (ADR 026).
+      API_HEALTH_PORT: '0',
       // The maintenance scheduler's timers stay off: tests run the jobs directly (runOnce).
       MAINTENANCE_ENABLED: 'false',
       // Its own scratch directory, so tests can check that jobs leave nothing behind.

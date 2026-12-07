@@ -11,12 +11,13 @@ import { StorageModule } from '../lib/storage/storage.module.js';
 import { WebhooksModule } from '../lib/webhooks/webhooks.module.js';
 import { EdgeDenyListModule } from '../lib/edge/edge-deny-list.module.js';
 import { LocksModule } from '../lib/locks/locks.module.js';
+import { TelemetryModule } from '../lib/telemetry/telemetry.module.js';
 import { WorkspaceModule } from '../lib/workspace/workspace.module.js';
 import { AssetEventsModule } from '../module/asset/asset-events.module.js';
 import { AssetJobsModule } from '../module/asset/asset-jobs.module.js';
-import { AssetMaintenanceJobsModule } from '../module/asset/asset-maintenance-jobs.module.js';
 import { AssetModule } from '../module/asset/asset.module.js';
 import { HealthModule } from '../module/health/health.module.js';
+import { WorkerMetricsModule } from '../module/health/metrics-http.modules.js';
 import { MaintenanceModule } from '../module/maintenance/maintenance.module.js';
 import { OutboxJobsModule } from '../module/outbox/outbox-jobs.module.js';
 import { ReliabilityModule } from '../module/reliability/reliability.module.js';
@@ -29,12 +30,14 @@ import { ReliabilityModule } from '../module/reliability/reliability.module.js';
  * (`WebhooksModule` + `OutboxJobsModule`), and deletes and collects assets
  * (`AssetMaintenanceJobsModule`, blocking them at the edge through `EdgeDenyListModule`). Its
  * readiness includes ffprobe. Its maintenance scheduler (`MaintenanceModule`, with
- * `LocksModule`) sweeps, reconciles and purges (ADR 025).
+ * `LocksModule`) sweeps, reconciles and purges (ADR 025). Its health port also serves
+ * `/metrics` (`TelemetryModule`, `WorkerMetricsModule`; ADR 026).
  */
 @Module({
   imports: [
     AppConfigModule,
     CoreModule,
+    TelemetryModule.forRoot('worker'),
     PrismaModule,
     RedisModule,
     StorageModule,
@@ -47,11 +50,11 @@ import { ReliabilityModule } from '../module/reliability/reliability.module.js';
     EdgeDenyListModule,
     LocksModule,
     HealthModule,
+    WorkerMetricsModule,
     AssetModule,
     ReliabilityModule,
     AssetEventsModule,
     AssetJobsModule,
-    AssetMaintenanceJobsModule,
     OutboxJobsModule,
     MaintenanceModule,
   ],

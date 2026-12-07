@@ -1,0 +1,34 @@
+# Local OpenTelemetry Collector (docker compose --profile observability; ADR 026).
+# Receives OTLP/HTTP from the api and the worker on :4318; traces go to Jaeger, metrics
+# pushed with METRICS_EXPORTER=otlp are exposed for Prometheus on :8889 with their names as
+# they are (they already carry their Prometheus suffixes).
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    add_metric_suffixes: false
+    resource_to_telemetry_conversion:
+      enabled: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/jaeger]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]

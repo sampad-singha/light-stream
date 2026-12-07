@@ -1,0 +1,130 @@
+name: Release gate (real R2 and Cloudflare)
+
+# The checks against real Cloudflare (ADR 027 §4 and §7, docs/manual-checks.md). Manual only:
+# they need the staging account's credentials as secrets of the `release-gate` environment,
+# and they write to (and clean up) the staging R2 bucket and KV namespace. Passing all of them
+# is the gate for turning the video pipeline on in production (PROJECT.md, release checklist).
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: Which check to run
+        type: choice
+        default: all
+        options:
+          - all
+          - r2-storage-contract
+          - r2-e2e-flow
+          - r2-object-events
+          - edge-live
+
+concurrency:
+  group: release-gate
+  cancel-in-progress: false
+
+env:
+  DATABASE_URL: postgresql://streaming:streaming@localhost:5432/streaming
+  TEST_DATABASE_URL: postgresql://streaming:streaming@localhost:5432/streaming_test
+  REDIS_URL: redis://localhost:6380
+  E2E_R2_ENDPOINT: ${{ secrets.E2E_R2_ENDPOINT }}
+  E2E_R2_ACCESS_KEY_ID: ${{ secrets.E2E_R2_ACCESS_KEY_ID }}
+  E2E_R2_SECRET_ACCESS_KEY: ${{ secrets.E2E_R2_SECRET_ACCESS_KEY }}
+  E2E_R2_BUCKET: ${{ vars.E2E_R2_BUCKET }}
+  E2E_R2_OUTPUTS_BUCKET: ${{ vars.E2E_R2_OUTPUTS_BUCKET }}
+
+jobs:
+  # The StoragePort contract suite on R2, by configuration only (docs/storage-providers.md).
+  r2-storage-contract:
+    if: inputs.check == 'all' || inputs.check == 'r2-storage-contract'
+    runs-on: ubuntu-latest
+    environment: release-gate
+    timeout-minutes: 20
+    env:
+      STORAGE_ENDPOINT: ${{ secrets.E2E_R2_ENDPOINT }}
+      STORAGE_REGION: auto
+      STORAGE_FORCE_PATH_STYLE: 'false'
+      STORAGE_ACCESS_KEY_ID: ${{ secrets.E2E_R2_ACCESS_KEY_ID }}
+      STORAGE_SECRET_ACCESS_KEY: ${{ secrets.E2E_R2_SECRET_ACCESS_KEY }}
+      # Names containing "test" (the suite refuses others).
+      TEST_STORAGE_ORIGINALS_BUCKET: ${{ vars.R2_TEST_ORIGINALS_BUCKET }}
+      TEST_STORAGE_OUTPUTS_BUCKET: ${{ vars.R2_TEST_OUTPUTS_BUCKET }}
+      STORAGE_ORIGINALS_BUCKET: streaming-originals
+      STORAGE_OUTPUTS_BUCKET: streaming-outputs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:storage
+
+  # One E2E flow (document + video, played through the edge stub) with the built images on R2.
+  r2-e2e-flow:
+    if: inputs.check == 'all' || inputs.check == 'r2-e2e-flow'
+    runs-on: ubuntu-latest
+    environment: release-gate
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install FFmpeg (sample media on the runner)
+        run: |
+          id=$(docker create mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9)
+          sudo docker cp "$id:/ffmpeg" /usr/local/bin/ffmpeg
+          docker rm "$id"
+      - run: npm run test:e2e:r2
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-r2
+          path: test-results
+          if-no-files-found: ignore
+
+  # The object-event backup trigger on real R2 + a real Cloudflare Queue (Task 6).
+  r2-object-events:
+    if: inputs.check == 'all' || inputs.check == 'r2-object-events'
+    runs-on: ubuntu-latest
+    environment: release-gate
+    timeout-minutes: 20
+    env:
+      E2E_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.E2E_CLOUDFLARE_ACCOUNT_ID }}
+      E2E_CLOUDFLARE_QUEUE_ID: ${{ vars.E2E_CLOUDFLARE_QUEUE_ID }}
+      E2E_CLOUDFLARE_API_TOKEN: ${{ secrets.E2E_CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Start PostgreSQL and Redis (the test database and Redis database only)
+        run: docker compose up -d --wait postgres redis
+      - run: npm run test:r2-events
+
+  # The deployed staging Worker on its zone (Task 12): playback, cache, ranges, expiry and
+  # renewal, the deny list. Deploy it first (docs/delivery.md: wrangler deploy --env staging).
+  edge-live:
+    if: inputs.check == 'all' || inputs.check == 'edge-live'
+    runs-on: ubuntu-latest
+    environment: release-gate
+    timeout-minutes: 15
+    env:
+      E2E_EDGE_BASE_URL: ${{ vars.E2E_EDGE_BASE_URL }}
+      E2E_EDGE_DELIVERY_KEY_ID: ${{ vars.E2E_EDGE_DELIVERY_KEY_ID }}
+      E2E_EDGE_DELIVERY_SECRET: ${{ secrets.E2E_EDGE_DELIVERY_SECRET }}
+      E2E_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.E2E_CLOUDFLARE_ACCOUNT_ID }}
+      E2E_EDGE_KV_NAMESPACE_ID: ${{ vars.E2E_EDGE_KV_NAMESPACE_ID }}
+      E2E_EDGE_KV_API_TOKEN: ${{ secrets.E2E_EDGE_KV_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:edge-live

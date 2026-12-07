@@ -2,8 +2,12 @@
 // between the two, so Prisma types never reach domain code (ADR 007).
 
 generator client {
-  provider = "prisma-client"
-  output   = "../src/generated/prisma"
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  // Explicit, so the output never depends on whether a tsconfig.json is present: the image
+  // generates the client (npm ci) before the sources are copied in (Dockerfile).
+  moduleFormat        = "esm"
+  importFileExtension = "js"
 }
 
 datasource db {
@@ -274,6 +278,9 @@ model OutboxEvent {
   occurredAt        DateTime          @map("occurred_at") @db.Timestamptz(3)
   /// The request that caused the change, when there was one; sent as X-Correlation-Id.
   correlationId     String?           @map("correlation_id")
+  /// The W3C trace context of the change (traceparent, tracestate); sent with the webhook (ADR 026).
+  traceParent       String?           @map("trace_parent")
+  traceState        String?           @map("trace_state")
   status            OutboxEventStatus @default(pending)
   /// Attempts in the current delivery window (reset by a replay).
   attempts          Int               @default(0)
@@ -341,13 +348,15 @@ model IdempotencyRecord {
 
 /// A scheduled maintenance job's lease: whoever holds it runs the job; it expires on its own.
 model MaintenanceLease {
-  name           String    @id
-  owner          String?
-  leasedUntil    DateTime? @map("leased_until") @db.Timestamptz(3)
-  lastStartedAt  DateTime? @map("last_started_at") @db.Timestamptz(3)
-  lastFinishedAt DateTime? @map("last_finished_at") @db.Timestamptz(3)
+  name            String    @id
+  owner           String?
+  leasedUntil     DateTime? @map("leased_until") @db.Timestamptz(3)
+  lastStartedAt   DateTime? @map("last_started_at") @db.Timestamptz(3)
+  lastFinishedAt  DateTime? @map("last_finished_at") @db.Timestamptz(3)
+  /// When a run last finished without error (the "not finished within 3 intervals" alert).
+  lastSucceededAt DateTime? @map("last_succeeded_at") @db.Timestamptz(3)
   /// What the last run reported (counts, or the error).
-  lastResult     String?   @map("last_result")
+  lastResult      String?   @map("last_result")
 
   @@map("maintenance_leases")
 }

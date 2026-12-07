@@ -2,6 +2,7 @@ import { Test } from '@nestjs/testing';
 import { CoreModule } from '../../src/common/core.module.js';
 import { AppConfigModule } from '../../src/config/config.module.js';
 import { PrismaModule } from '../../src/lib/database/prisma.module.js';
+import { TelemetryModule } from '../../src/lib/telemetry/telemetry.module.js';
 import { PrismaService } from '../../src/lib/database/prisma.service.js';
 import { AssetModule } from '../../src/module/asset/asset.module.js';
 import { ReliabilityModule } from '../../src/module/reliability/reliability.module.js';
@@ -14,6 +15,7 @@ export async function createPersistenceModule() {
       AppConfigModule,
       CoreModule,
       PrismaModule,
+      TelemetryModule.forRoot('worker'),
       AssetModule,
       ReliabilityModule,
     ],

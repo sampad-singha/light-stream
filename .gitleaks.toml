@@ -1,0 +1,29 @@
+# Secrets scan (gitleaks, ADR 027 §5): the default rules, minus values that are public by
+# design. Each entry names the exact value or file. Never allowlist a real secret: remove it
+# from the code and rotate it instead.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The shared delivery-token test vectors (test-only keys, published for both edges)"
+paths = ['''(^|/)docs/delivery-token-vectors\.json$''']
+
+[[allowlists]]
+description = "The logger redaction tests: fake tokens and secrets fed in on purpose"
+paths = ['''(^|/)src/common/logging/context-aware-logger\.spec\.ts$''']
+
+[[allowlists]]
+description = "Test-only fixture secrets in unit and integration tests"
+regexTarget = "match"
+regexes = [
+  '''q0dJ3m6Wb0r5o7pQyB8xg1Vf2uN4kL9sT3hR6cE1aZw=''',
+  '''integration-test-delivery-secret-0123456789''',
+  '''Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0Z2FycGx5''',
+  '''cGx1Z2h4eXp6eXRoZnVnYmxpbmt3aWJibGV3b2JibGU=''',
+  '''b2JzZXJ2YWJpbGl0eS10ZXN0LXNlY3JldC0wMTIzNDU2Nzg5''',
+  '''observability-test-secret-0123456789''',
+]
+
+[[allowlists]]
+description = "The NestJS starter README's public CircleCI badge token (initial commit only)"
+commits = ["6c1f489f9603a79de415f07204153778d3928fc8"]

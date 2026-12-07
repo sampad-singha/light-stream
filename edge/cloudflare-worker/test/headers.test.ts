@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { attachmentDisposition, sanitizeFileName } from '../src/headers.js';
+import { attachmentDisposition, sanitizeFileName } from '../../shared/src/headers.js';
 import { parseRange } from '../src/index.js';
 
 describe('Content-Disposition (RFC 6266, filename* in UTF-8)', () => {

@@ -81,7 +81,8 @@ An S3/SQS adapter can be added behind the same port.
 - **Notification rule:** `object-create` on the originals bucket, prefix **`originals/` only**,
   so worker writes to `outputs/` raise no events.
 - **Consumer:** HTTP pull, `--message-retries 5`, and a **dead-letter queue**.
-  - Nothing consumes the DLQ automatically. Its depth is logged and alerted on (Task 15).
+  - Nothing consumes the DLQ automatically. Its depth is a metric with an alert
+    (`streaming_object_events_dlq_messages`, ADR 026).
   - The Task 14 reconciler covers anything that ends up there (missed single-PUT uploads).
   - The Cloudflare docs partly conflict on whether pull consumers use the DLQ; the live test
     setup confirms it.

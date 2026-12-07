@@ -1,12 +1,9 @@
 import { Controller, Get, UseFilters } from '@nestjs/common';
 import { Public } from '@nestjs/authentication';
 import { ApiExcludeController } from '@nestjs/swagger';
-import { HealthCheck, HealthCheckService } from '@nestjs/terminus';
+import { HealthCheck } from '@nestjs/terminus';
 import { HealthCheckFilter } from './health-check.filter.js';
-import { DatabaseHealthIndicator } from './indicators/database.indicator.js';
-import { RedisHealthIndicator } from './indicators/redis.indicator.js';
-import { StorageHealthIndicator } from './indicators/storage.indicator.js';
-import { TranscoderHealthIndicator } from './indicators/transcoder.indicator.js';
+import { Readiness } from './readiness.js';
 
 /** Probes for orchestrators and load balancers: public, and not part of Main's contract. */
 @Public()
@@ -14,13 +11,7 @@ import { TranscoderHealthIndicator } from './indicators/transcoder.indicator.js'
 @UseFilters(HealthCheckFilter)
 @Controller('health')
 export class HealthController {
-  constructor(
-    private readonly health: HealthCheckService,
-    private readonly database: DatabaseHealthIndicator,
-    private readonly redis: RedisHealthIndicator,
-    private readonly storage: StorageHealthIndicator,
-    private readonly transcoder: TranscoderHealthIndicator,
-  ) {}
+  constructor(private readonly readiness: Readiness) {}
 
   /** Liveness: the process is up. Never touches dependencies; restarting does not fix a database. */
   @Get('live')
@@ -35,13 +26,6 @@ export class HealthController {
   @Get('ready')
   @HealthCheck()
   ready() {
-    return this.health.check([
-      () => this.database.isHealthy('database'),
-      () => this.redis.isHealthy('redis'),
-      () => this.storage.isHealthy('storage'),
-      ...(this.transcoder.applies
-        ? [() => this.transcoder.isHealthy('ffmpeg')]
-        : []),
-    ]);
+    return this.readiness.check();
   }
 }

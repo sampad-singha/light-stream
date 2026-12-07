@@ -3,6 +3,9 @@ import { Prisma } from '../../../generated/prisma/client.js';
 import { PrismaService } from '../../../lib/database/prisma.service.js';
 import {
   OutboxStore,
+  type OutboxEventRecord,
+  type OutboxListFilter,
+  type OutboxStats,
   type ReplayFilter,
 } from '../application/outbox-store.port.js';
 import type { OutboxEvent } from '../domain/outbox-event.js';
@@ -16,6 +19,8 @@ interface ClaimedRow {
   payload: Record<string, unknown>;
   occurred_at: Date;
   correlation_id: string | null;
+  trace_parent: string | null;
+  trace_state: string | null;
   attempts: number;
   delivery_started_at: Date;
   created_at: Date;
@@ -52,8 +57,8 @@ export class PrismaOutboxStore extends OutboxStore {
       FROM due
       WHERE o.id = due.id
       RETURNING o.id, o.event_type, o.schema_version, o.asset_id, o.asset_version,
-        o.payload, o.occurred_at, o.correlation_id, o.attempts, o.delivery_started_at,
-        o.created_at`;
+        o.payload, o.occurred_at, o.correlation_id, o.trace_parent, o.trace_state, o.attempts,
+        o.delivery_started_at, o.created_at`;
     return rows
       .sort(
         (a, b) =>
@@ -69,6 +74,8 @@ export class PrismaOutboxStore extends OutboxStore {
         payload: row.payload,
         occurredAt: row.occurred_at,
         correlationId: row.correlation_id,
+        traceparent: row.trace_parent,
+        tracestate: row.trace_state,
         attempts: row.attempts,
         deliveryStartedAt: row.delivery_started_at,
       }));
@@ -157,6 +164,58 @@ export class PrismaOutboxStore extends OutboxStore {
       WHERE status = 'pending' AND next_attempt_at < ${dueBefore}
         AND (leased_until IS NULL OR leased_until <= now())`;
     return { count: Number(row?.count ?? 0), oldestDueAt: row?.oldest ?? null };
+  }
+
+  async stats(): Promise<OutboxStats> {
+    const [row] = await this.prisma.$queryRaw<
+      { pending: bigint; dead: bigint; oldest_due_seconds: number | null }[]
+    >`
+      SELECT
+        count(*) FILTER (WHERE status = 'pending') AS pending,
+        count(*) FILTER (WHERE status = 'dead') AS dead,
+        EXTRACT(EPOCH FROM now() - min(next_attempt_at)
+          FILTER (WHERE status = 'pending' AND next_attempt_at <= now()))::float8
+          AS oldest_due_seconds
+      FROM outbox_events WHERE status IN ('pending', 'dead')`;
+    return {
+      pending: Number(row?.pending ?? 0),
+      dead: Number(row?.dead ?? 0),
+      oldestDueSeconds: Math.max(0, row?.oldest_due_seconds ?? 0),
+    };
+  }
+
+  async list(filter: OutboxListFilter): Promise<OutboxEventRecord[]> {
+    const rows = await this.prisma.outboxEvent.findMany({
+      where: {
+        ...(filter.status === undefined ? {} : { status: filter.status }),
+        ...(filter.eventType === undefined
+          ? {}
+          : { eventType: filter.eventType }),
+        ...(filter.assetId === undefined ? {} : { assetId: filter.assetId }),
+        ...(filter.beforeId === undefined
+          ? {}
+          : { id: { lt: filter.beforeId } }),
+      },
+      orderBy: { id: 'desc' },
+      take: filter.limit,
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      eventType: row.eventType,
+      assetId: row.assetId,
+      assetVersion: row.assetVersion,
+      status: row.status,
+      attempts: row.attempts,
+      occurredAt: row.occurredAt,
+      createdAt: row.createdAt,
+      deliveryStartedAt: row.deliveryStartedAt,
+      nextAttemptAt: row.nextAttemptAt,
+      sentAt: row.sentAt,
+      deadAt: row.deadAt,
+      lastStatusCode: row.lastStatusCode,
+      lastError: row.lastError,
+      correlationId: row.correlationId,
+    }));
   }
 
   purge(input: {

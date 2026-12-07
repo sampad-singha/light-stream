@@ -1,0 +1,156 @@
+# Alert rules for the Streaming Service (ADR 026 §4, §5; runbook: docs/observability.md).
+#
+# Every rule has `severity: page` (wake someone) or `ticket` (fix in working hours) and a
+# one-line `runbook`. Rules that mirror an `ALERT …` log line name it in their `log_line`
+# annotation; the log line stays. Metrics come from every instance: rules on cluster-wide
+# values (queues, the outbox, maintenance) take the max across workers.
+groups:
+  - name: streaming
+    rules:
+      # --- Queues ----------------------------------------------------------------------
+      - alert: StreamingQueueWaitHigh
+        # file assets go to the document queue.
+        expr: max by (queue) (streaming_queue_oldest_waiting_seconds{queue=~"document|image"}) > 600
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'The oldest {{ $labels.queue }} job has waited more than 10 minutes'
+          runbook: 'Workers too few or stuck: check GET /internal/v1/admin/queues and worker readiness; add document/image workers.'
+
+      - alert: StreamingVideoQueueWaitHigh
+        expr: max by (queue) (streaming_queue_oldest_waiting_seconds{queue="video"}) > 3600
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'The oldest video job has waited more than 1 hour'
+          runbook: 'Video workers saturated or short of disk: check /admin/queues and streaming_worker_disk_free_ratio; scale video workers.'
+
+      # --- Processing ------------------------------------------------------------------
+      - alert: StreamingProcessingFailureSpike
+        # Transient and lost failures only: a permanent one is the file's fault, not ours.
+        expr: |
+          (
+            sum(increase(streaming_processing_jobs_total{outcome=~"failed_transient|failed_lost"}[15m]))
+              / clamp_min(sum(increase(streaming_processing_jobs_total[15m])), 1)
+          ) > 0.05
+          and
+          sum(increase(streaming_processing_jobs_total{outcome=~"failed_transient|failed_lost"}[15m])) >= 5
+        labels:
+          severity: page
+        annotations:
+          summary: 'More than 5 % of processing jobs (and at least 5) failed in 15 minutes, not because of their files'
+          runbook: 'Group streaming_processing_failures_total by error_code; check storage, FFmpeg and worker logs; GET /admin/assets?status=failed&errorCode=… lists the assets.'
+
+      - alert: StreamingProcessingLost
+        expr: sum(increase(streaming_processing_lost_total[1h])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          log_line: 'ALERT asset … PROCESSING_LOST'
+          summary: 'An asset failed with PROCESSING_LOST: its processing was lost too many times'
+          runbook: 'Find why workers lose jobs (crashes, OOM, Redis flushes); then POST /internal/v1/assets/{id}/retry (admin) for GET /admin/assets?status=failed&errorCode=PROCESSING_LOST.'
+
+      # --- Webhooks and the outbox -----------------------------------------------------
+      - alert: StreamingOutboxLag
+        expr: max(streaming_outbox_oldest_due_seconds) > 600
+        labels:
+          severity: page
+        annotations:
+          log_line: 'ALERT webhook delivery stalled'
+          summary: 'A webhook event has been due for more than 10 minutes and is not sent'
+          runbook: 'Is a worker running the dispatcher (WEBHOOK_URL, WEBHOOK_DISPATCHER_ENABLED)? Is Main answering? GET /admin/outbox?status=pending shows the backlog.'
+
+      - alert: StreamingWebhookDeadEvents
+        expr: max(streaming_outbox_events{status="dead"}) > 0
+        labels:
+          severity: ticket
+        annotations:
+          log_line: 'ALERT webhook dead'
+          summary: 'Webhook events are dead: Main did not take them within the retry window'
+          runbook: 'GET /admin/outbox?status=dead; fix the cause, then POST /admin/events/replay. Silence it for events Main rejected for good (they are purged after OUTBOX_DEAD_RETENTION).'
+
+      - alert: StreamingWebhookEndpointRefusing
+        expr: sum(increase(streaming_webhook_refused_total[10m])) >= 10
+        labels:
+          severity: page
+        annotations:
+          log_line: 'ALERT webhook endpoint likely misconfigured'
+          summary: 'Main answered 401/403/404 to at least 10 webhooks in 10 minutes'
+          runbook: 'Check WEBHOOK_URL and that Main has the current signing key (WEBHOOK_SIGNING_KEY_ID, docs/webhooks.md); events keep retrying meanwhile.'
+
+      # --- Object events ---------------------------------------------------------------
+      - alert: StreamingObjectEventsDeadLetters
+        expr: max(streaming_object_events_dlq_messages) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'Object events are in the dead-letter queue (nothing consumes it)'
+          runbook: "Inspect the DLQ messages (docs/object-events.md); the uploads they announced are confirmed by Main's complete call or the missed-upload sweep anyway."
+
+      # --- Workers ---------------------------------------------------------------------
+      - alert: StreamingWorkerDiskLow
+        expr: streaming_worker_disk_free_ratio < 0.20
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'A worker has less than 20 % of its temp disk free'
+          runbook: 'Check for leftover workspaces (the hourly sweep-temp-disk) and grow the worker volume (docs/processing.md).'
+
+      - alert: StreamingWorkerDiskCritical
+        expr: streaming_worker_disk_free_ratio < 0.10
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: 'A worker has less than 10 % of its temp disk free'
+          runbook: 'Videos wait for disk and then fail: drain the worker, free or grow its volume now (docs/processing.md).'
+
+      - alert: StreamingWorkerDiskInsufficient
+        expr: sum(increase(streaming_worker_disk_insufficient_total[1h])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          log_line: 'ALERT insufficient worker disk'
+          summary: 'A video task failed because no worker had the disk it needs'
+          runbook: "Grow the video workers' disk (VIDEO_DISK_* sizing, docs/processing.md), then retry the asset (admin)."
+
+      - alert: StreamingWorkerNotReady
+        expr: (streaming_ready{runtime="worker"} == 0) or (up{job="streaming-worker"} == 0)
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: 'A worker has not been ready (or not reachable) for 5 minutes'
+          runbook: 'GET /health/ready on its health port names the failing dependency (database, redis, storage, ffmpeg); restart it if it is wedged.'
+
+      # --- Maintenance and deletion ----------------------------------------------------
+      - alert: StreamingMaintenanceJobOverdue
+        expr: |
+          (time() - max by (job) (streaming_maintenance_last_success_timestamp_seconds))
+            > 3 * max by (job) (streaming_maintenance_interval_seconds)
+        labels:
+          severity: ticket
+        annotations:
+          summary: 'Maintenance job {{ $labels.job }} has not finished within 3 of its intervals'
+          runbook: 'GET /internal/v1/admin/maintenance shows its last result and lease; check that a worker runs the scheduler (MAINTENANCE_ENABLED).'
+
+      - alert: StreamingMaintenanceJobFailing
+        expr: sum by (job) (increase(streaming_maintenance_runs_total{outcome="failed"}[1h])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          log_line: 'ALERT maintenance job <name> failed'
+          summary: 'Maintenance job {{ $labels.job }} failed'
+          runbook: 'It runs again at its next interval; read its last result in GET /admin/maintenance, fix the cause, then POST /admin/maintenance/{job}/run.'
+
+      - alert: StreamingAssetDeletionFailed
+        expr: sum(increase(streaming_asset_deletions_total{outcome="failed"}[1h])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          log_line: 'ALERT maintenance job … (asset.delete) failed for good'
+          summary: 'An asset delete job failed for good; the asset stays deleting'
+          runbook: 'The lost-work reconciler enqueues it again within 15 min; if it keeps failing, check storage access and the edge deny list (docs/storage-lifecycle.md).'

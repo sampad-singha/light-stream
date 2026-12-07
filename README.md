@@ -250,9 +250,11 @@ These are the shapes to aim for. The OpenAPI spec generated in Task 4 is the off
 | Playback / view / download session | Fallback token issue. Normally Main signs tokens itself. |
 | Block asset | Admin: refuse an asset at every edge within about a minute (deny list), whatever tokens are out. |
 | Webhook replay | Admin: re-send events by time range or by asset. |
+| Admin views | Admin: one asset's history (jobs, steps, tasks, references, webhook deliveries), assets by status or `errorCode`, queues, the outbox, maintenance status and run-now (ADR 026). |
 
 - **Auth:** a service-to-service credential (short-lived signed service token, or mTLS at the ingress). Never a user JWT.
 - **Correlation:** an `X-Correlation-Id` sent by Main is passed through logs, jobs and webhooks.
+- **Tracing:** a W3C `traceparent` sent by Main is continued through the API, the queue job and the webhook, which carries it back (ADR 026).
 - **Errors:** a stable `errorCode`, a message and a `correlationId`.
 
 ### 7.2 Streaming → Main (webhooks)
@@ -298,7 +300,7 @@ Delivery guarantees (ADR 022, docs/webhooks.md):
 | **Secure** | Private storage. Short-lived upload URLs. Token-checked delivery covering every segment. File type verified from bytes. All internal routes authenticated. No storage credentials ever reach clients. |
 | **Cache-friendly delivery** | Outputs are immutable, with long cache headers. The token is kept out of the cache key. Playlists use relative URIs. |
 | **Isolated** | Own database and Redis. Never reads or writes Main's database. No shared schema. |
-| **Observable** | Structured logs with correlation, asset and job IDs. Metrics for queue depth and age, step durations, failures by code, outbox lag and free disk. Traces across API → job → webhook. |
+| **Observable** | Structured logs with correlation, asset and job IDs. Metrics for queue depth and age, step durations, failures by code, outbox lag and free disk. Traces across API → job → webhook. Alert rules and a dashboard in the repo (ADR 026, docs/observability.md). |
 | **Independently scalable** | `api` and `worker` scale separately. Worker concurrency per queue and disk-based admission come from config. |
 
 ---
@@ -322,6 +324,8 @@ Delivery guarantees (ADR 022, docs/webhooks.md):
 | D13 | `api` and `worker` as separate processes from one codebase | A crashing FFmpeg job can't take down the API, and the two scale separately. |
 | D14 | Attach/detach plus garbage collection of unattached assets | Prevents orphaned assets when Main's save fails after an upload. |
 | D15 | A single-runner lock for scheduled jobs | Reconcilers run once, even with many worker instances. |
+| D16 | OpenTelemetry behind ports; `/metrics` only on the health ports; alert rules and the dashboard in the repo | Vendor-neutral export (Prometheus or OTLP), metrics never on the port Main calls, and alerts reviewed like code (ADR 026). |
+| D17 | E2E and failure tests on the built images; security checks on every PR; hardened images; real Cloudflare as a manual release gate | Every failure below is proven nightly against what ships, a leak or an unauthenticated route can't merge, and video reaches production only after the real-edge checks pass (ADR 027). |
 
 When you make a new decision, add an ADR in `docs/adr/` and, if it is significant, a row here.
 
@@ -361,6 +365,8 @@ Define the layout in one module. Main never sees or stores these keys. Storage l
 ---
 
 ## 12. Failure scenarios the system must survive
+
+The scenarios that need the whole system run end to end against the built images every night (docs/e2e.md, ADR 027); the others are covered by the integration suite.
 
 | Scenario | Expected behaviour |
 |---|---|

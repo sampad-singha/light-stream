@@ -35,6 +35,7 @@ import { ProcessingCancellation } from '../processing-cancellation.js';
 import { ProgressReporter } from './progress-reporter.js';
 import type { AudioSpec, RenditionSpec } from './transcoding.step.js';
 import { VideoSettings } from './video-settings.js';
+import { ProcessingMetrics } from '../processing-metrics.js';
 
 /**
  * Runs one of a video's child jobs, a rendition or the audio track (ADR 020):
@@ -67,6 +68,7 @@ export class RunVideoTask {
     private readonly transaction: TransactionRunner,
     private readonly cancellation: ProcessingCancellation,
     private readonly clock: Clock,
+    private readonly metrics: ProcessingMetrics,
   ) {}
 
   async execute(run: JobRun): Promise<void> {
@@ -161,7 +163,8 @@ export class RunVideoTask {
     const now = this.clock.now();
     const waited = now.getTime() - (task.waitingForDiskSince ?? now).getTime();
     if (waited >= disk.maxWaitMs) {
-      // TODO(Task 15): a metric and an alert rule; until then this log line is the alert.
+      // Metric: streaming_worker_disk_insufficient_total; rule StreamingWorkerDiskInsufficient.
+      this.metrics.diskInsufficient();
       this.logger.error(
         `ALERT insufficient worker disk: task ${task.id} needs ${needed} bytes free, the worker has ${free}; waited ${Math.round(waited / 60_000)} min. Grow the video workers' disk (docs/processing.md).`,
       );

@@ -120,7 +120,8 @@ next_attempt_at)` for the claim, `(occurred_at)` for replay by time range.
 - **Shutdown** (`onModuleDestroy`, before Prisma disconnects): requests in flight are aborted;
   events that got no answer are released without counting an attempt.
 - **Alerts** are `error` logs starting `ALERT webhook`: each dead event, and a run of
-  401/403/404. Metrics come with Task 15.
+  401/403/404. Each also has a metric and an alert rule (ADR 026), and every webhook carries
+  the W3C `traceparent` of the change that wrote it.
 
 ## 7. Replay and scopes
 

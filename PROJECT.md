@@ -20,7 +20,8 @@ and the reasons behind decisions are in [docs/adr/](docs/adr/).
 | 12 | Task 12 — Delivery tokens and edge verifier | Done (2026-12-05); the staging check on a real Cloudflare zone is deferred until that environment is set up |
 | 13 | Task 13 — References, deletion and storage lifecycle | Done (2026-12-05); GC in **dry run** for the first production week; GC scheduled in Task 14 |
 | 14 | Task 14 — Maintenance and reconciliation jobs | Done (2026-12-05); GC and orphan sweep in **dry run** for the first production week |
-| 15 | Task 15 — Observability and operations | Next |
+| 15 | Task 15 — Observability and operations | Done (2026-12-06); Main should send `traceparent` and continue the webhook's trace |
+| 16 | Task 16 — End-to-end, failure testing and hardening | Done (2026-12-07); the real-Cloudflare checks are pending (owner: you), and video stays **off in production** until they pass |
 
 **Work needed on Main's side** is tracked in [its own section](#work-needed-on-mains-side) below.
 
@@ -1867,6 +1868,221 @@ The plan fixes: structured logs with `correlationId`, `assetId` and `jobId` on e
 
 ---
 
+## Phase 15 — Observability and operations
+
+**Completed:** 2026-12-06 · **Plan task:** 15 · **Milestone:** M5 (Production-ready), in progress
+
+### Answers that shaped this phase
+- **Metrics:** the OpenTelemetry SDK behind `MetricsPort`; exporter by config, `prometheus` (default) or `otlp`. Prometheus: `/metrics` on each runtime's health port, never the API port, optional bearer token, network-restricted. An optional `observability` Compose profile (collector, Prometheus, Grafana, Jaeger), off by default.
+- **Tracing:** OTLP to a collector; parent-based ratio sampler, 1.0 in staging and 0.1 in production; W3C `traceparent` (+ baggage), `X-Correlation-Id` kept. The trace rides in BullMQ job data and on outbox rows and goes out with the webhook: one upload = one connected trace from Main's request to the webhook.
+- **Logs:** JSON to stdout with `trace_id`, `span_id`, `service.name`, `service.version`, `deployment.environment`, plus `correlationId`, `assetId`, `jobId` where known. Redact presigned URLs, delivery tokens, Authorization headers, webhook signatures, keys and secrets, each proven by a test.
+- **Alerts:** every `ALERT` log line becomes a metric and a documented rule (log line kept); Prometheus rule YAML in ops/alerts, each `page` or `ticket` with a one-line runbook.
+- **Thresholds:** queue wait document/image > 10 min, video > 1 h (ticket); failure spike > 5 % and ≥ 5 in 15 min, transient/lost only (page); outbox lag > 10 min (page); dead events > 0 (ticket); 401/403/404 ≥ 10 in 10 min (page); DLQ > 0 (ticket); `PROCESSING_LOST` > 0 (ticket); worker disk < 20 % (ticket), < 10 % (page); worker not ready 5 min (page); a maintenance job not finished within 3 intervals (ticket).
+- **Admin endpoints** (`streaming:admin`, paginated, in OpenAPI, no raw SQL or Redis): asset history; assets by status and errorCode; maintenance status; maintenance run-now through the same lock with dryRun; queues; the outbox.
+- **Dashboards:** one Grafana overview as JSON in the repo, auto-loaded by the local profile.
+
+### Delivered
+- **Telemetry ports** (src/common/telemetry): `Tracing` (`inSpan`, `currentCarrier`), `MetricsPort` (counters, histograms, observable gauges), the **metric catalog** (`metric-catalog.ts`: 22 metrics, their labels, runtimes and the label sets that start at 0), `ActiveTrace` (the logger's view of the current span).
+- **`TelemetryModule.forRoot(runtime)`** (src/lib/telemetry, global, both runtimes): `OtelTracing` (W3C trace context + baggage, `ParentBasedSampler(TraceIdRatioBasedSampler)`, OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set), `OtelMetrics` (Prometheus reader with no server of its own, or a periodic OTLP reader), `MetricsEndpoint` (`/metrics` with the optional bearer token). OpenTelemetry JS 3.x (`@opentelemetry/sdk-trace`, `sdk-metrics`, exporters 0.302).
+- **`/metrics`:** the worker's health port (`MetricsController`, `WorkerMetricsModule`); the api's new **`API_HEALTH_PORT`** (3002, `ApiMetricsServer`, a plain HTTP server with `/metrics` only). `API_PORT` answers 404.
+- **Trace propagation:** `TraceContextMiddleware` (api: server span continuing Main's `traceparent`, HTTP metrics by route template, `assetId` from the path); producer spans and `_trace` / `_correlationId` in BullMQ job data; consumer spans and a request context (`correlationId`, `assetId`, `jobId`) per job attempt; a span per pipeline step; outbox rows store `trace_parent` / `trace_state` (migration `20261205160000_observability`); the dispatcher sends each webhook in a client span and the webhook carries `traceparent` / `tracestate`. Maintenance runs are traces of their own.
+- **Logs:** `ContextAwareLogger` adds the service, trace and context fields; **`redact.ts`** masks secrets by pattern and by configured value on every line, in JSON and text; Nest's `redact` option masks secret property names.
+- **Metrics at their sources:** `ProcessingMetrics` (jobs by outcome, failures by errorCode and kind, step durations, recoveries, `PROCESSING_LOST`, disk give-ups); the dispatcher (deliveries, refusals); the delete job; the scheduler (runs, interval, last success from the new `maintenance_leases.last_succeeded_at`); gauges for queues (`JobQueue.stats`), the outbox (`OutboxStore.stats`), worker disk (`Workspaces.usage`), readiness (`streaming_ready`, cached 30 s), and the Cloudflare DLQ (`DeadLetterQueue` port, `CloudflareDeadLetterQueue` on the queue metrics API, polled every `CLOUDFLARE_DLQ_POLL_INTERVAL`).
+- **Admin endpoints:** `GET /admin/assets/{id}/history`, `GET /admin/assets`, `GET /admin/outbox`, `GET /admin/maintenance`, `POST /admin/maintenance/{job}/run`, `GET /admin/queues` (keyset pages, `nextCursor`). Checkpoints now keep each step's start time. The `maintenance` queue consumer moved to the maintenance module and runs `maintenance.run` jobs through the scheduler (`runRequested`: the lease, without the 80 % gap); `MaintenanceCatalog` is shared with the api. New error codes `MAINTENANCE_JOB_NOT_FOUND` (404), `MAINTENANCE_JOB_RUNNING` (409), `DRY_RUN_NOT_SUPPORTED` (400), `QUEUE_UNAVAILABLE` (503).
+- **ops/:** `alerts/streaming.rules.yml` (15 rules), `dashboards/streaming-overview.json` (22 panels in 7 rows), `otel-collector/config.yaml`, `prometheus/prometheus.yml`, Grafana provisioning. Compose profile `observability`; `npm run observability:up` / `:down`.
+- **Config:** `API_HEALTH_PORT`, `SERVICE_VERSION`, `DEPLOYMENT_ENVIRONMENT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER_RATIO`, `METRICS_EXPORTER`, `METRICS_EXPORT_INTERVAL`, `METRICS_BEARER_TOKEN`, `CLOUDFLARE_DLQ_QUEUE_ID`, `CLOUDFLARE_DLQ_POLL_INTERVAL`, with startup checks (OTLP metrics need the endpoint; the DLQ needs the account and token; the health port differs from the API port). The int env sets `API_HEALTH_PORT=0`.
+- **Docs:** ADR 026 (new); ADRs 015, 017, 020, 022, 025 amended; **docs/observability.md** (ports, config, queries, alerts with first steps, traces, logs, admin views, the local stack); docs/maintenance.md, webhooks.md (the `traceparent` header), object-events.md, processing.md, job-queue.md; README §7.1, §8, §9 (D16); plan Task 15; CLAUDE.md; .env.example; docs/openapi.json (6 new paths, nothing existing changed).
+
+### Decisions recorded
+- ADR 026: metrics (port, exporters, ports, catalog, what is measured where), tracing (propagation through the API, the queue, the outbox and the webhook), logs and redaction, alerts and thresholds, admin endpoints, dashboards and the local stack.
+- Choices made within the answers:
+  - **The api gets its own health port** (`API_HEALTH_PORT`, 3002) for `/metrics`: it had none, and `/metrics` must never be on the port Main calls. Its probes stay on `API_PORT` as before.
+  - **Counters start at 0 for their known label sets**: otherwise the first `PROCESSING_LOST`, dead event or failed run would show as a new series at 1, with no `increase()`, and its alert would never fire. `streaming_processing_failures_total` keeps an open `error_code` label for detail; the alerts use `streaming_processing_jobs_total`, whose `failed_*` outcomes start at 0.
+  - **A job counts once, where it ends in the database** (not in the queue consumer), so a video's tasks and finalize job don't double-count it. Lost jobs count as `failed_lost`.
+  - **"Queue wait" is the oldest waiting job's age since it was added or last started**: BullMQ keeps no "waiting since", so a retried job counts from its previous attempt.
+  - **Run-now goes through the `maintenance` queue to a worker** and takes the job's lease; the api refuses it (409) while the lease is held, and a worker that finds the lease taken meanwhile skips it. It ignores the schedule's 80 % gap, never the lease. Without `dryRun` the worker's own setting applies.
+  - **"Not finished within 3 intervals" uses a new `last_succeeded_at`**, and a job that never succeeded counts from the worker's start, so a job that never runs still alerts.
+  - **The rule for `ALERT` lines without a threshold in the answers** (disk give-ups, failed maintenance runs, failed deletions) is "any in the last hour", ticket.
+  - **"Worker not ready" also fires when the worker can't be scraped** (`up == 0`): a dead worker reports nothing.
+  - **Admin lists page by keyset on ULID ids** (newest first, `cursor` = the last id): stable while rows are added. Maintenance and queues are fixed catalogs, one page.
+  - **The history pages processing jobs** (`limit`, `cursor`) and shows the first 100 references and the newest 100 events with their totals.
+  - **Span error messages are redacted like logs.**
+  - **Gauges answer within 3 s or are left out** of that scrape: a dependency that is down mustn't stop the rest.
+
+### Verification
+- `npm test`: **926 of 926** pass (64 new): the logger's fields and **every redaction case, in JSON and text** (presigned URL, delivery token in an edge path, Authorization header, bare bearer token, webhook signature, private key, configured secret, password in a connection URL, `*_SECRET=` pairs, object properties, error stacks; JSON stays valid; ordinary text and error codes untouched); the tracing adapter (continues a `traceparent`, nests, new trace for `null`, an unsampled trace still propagates, a sampled parent wins at ratio 0, redacted span errors); the metrics adapter (worker counters at 0 from startup, Prometheus names, histograms, a failing gauge left out, no worker series in the api, the bearer token); **the alert rules and the dashboard against the catalog** (known names only, severity and runbook on each rule, the agreed thresholds, every `ALERT` line covered, every metric on the dashboard).
+- `npm run test:int`: **296 of 296** pass (16 new, `test/observability.int-spec.ts`, api + worker runtimes, PostgreSQL, MinIO, BullMQ, FFmpeg, a fake Main):
+  - **a trace started in a fake Main request continues through the API, the queue job and the outbound webhook**: the job data, all three outbox rows and all three webhooks carry Main's trace id (each webhook from its own span) and its correlation id
+  - **log lines of the job carry `trace_id`, `span_id`, `correlationId`, `assetId`, `jobId`** and the service fields; nothing in the logs holds the webhook secret, a presigned signature or a webhook signature
+  - **the worker's `/metrics` shows every worker series** (but the DLQ gauge, which needs a DLQ, and the errorCode-labelled failures, which need a failure); **the api's `/metrics` on `API_HEALTH_PORT` shows exactly the api's series; `/metrics` on the API port is a 404**, with or without a token
+  - **each admin endpoint answers 403 `INSUFFICIENT_SCOPE` without `streaming:admin`** and works with it; the history (jobs, step times, events with delivery state, no keys or URLs), status and errorCode filters, cursor pages, the outbox listing, the queues
+  - **run-now respects the lock**: 409 while the lease is held and nothing enqueued; a queued run takes the lease on a worker (despite the schedule gap) and records its result and success; a run whose lease was taken meanwhile is skipped and leaves the holder untouched; `dryRun` passed to GC, refused for other jobs; unknown job 404
+- `npm run test:storage` 35 of 35, `npm run test:edge` 95 of 95. `npm run lint` (no warnings), Prettier, `tsc`, `npm run build` clean; `npm run openapi:check` up to date (only additions); `prisma migrate diff`: no drift; `docker compose --profile observability config` valid.
+- **Smoke test of the built runtimes:** worker `/metrics` on 3001 → 200; api `/metrics` on 3002 → 200 with `streaming_ready{runtime="api"}`; `/metrics` on 3000 → 404; JSON log lines carry `service.name`, `service.version`, `deployment.environment`.
+
+### Problems found and fixed during the phase
+- **OpenTelemetry peer versions:** the newest `@opentelemetry/api` (1.10) conflicts with `sdk-trace-base` 2.x; the 3.x set (`@opentelemetry/sdk-trace`, `sdk-metrics`, `core`, `resources` 3.1.2, exporters 0.302) agrees, pinned exactly.
+- **Nest calls `printStackTrace` with `undefined`** for an error logged without a trace; the redacting override now passes non-strings through.
+- **An empty `OTEL_EXPORTER_OTLP_ENDPOINT` is an invalid URL**; the int env leaves it unset.
+- **The local MinIO healthcheck failed** (`mc ready local` with no `local` alias in a fresh container), so `npm run infra:up` stopped; the service now sets `MC_HOST_local`.
+- Shell quoting turned backticks in a patch into command substitutions (the env schema's comments); fixed with the editor.
+
+### Known gaps
+- **No live check against a real collector, Prometheus or Grafana**: the compose profile's config is validated, and the rules and dashboard are checked against the catalog, but the stack wasn't started here.
+- **The Cloudflare DLQ gauge is untested against Cloudflare** (no account in tests); it needs a token with Queues read.
+- **The edge Worker has no logs or metrics pipeline** (Logpush or Workers Analytics): not in this phase's answers.
+- **Queue wait of a retried job** includes its previous attempt (BullMQ has no "waiting since").
+- **Outbox rows written before this release have no trace**; their webhooks start a new one.
+- **Dead events alert until replayed or purged** (90 days): events Main rejected for good need a silence.
+
+### Open questions for Phase 16 (end-to-end, failure testing and hardening)
+The plan fixes: an E2E suite on Compose (MinIO, Postgres, Redis, a fake Main, a local edge-verifier stub) for video, document and image; failure scenarios (kill a worker mid-transcode, duplicate object events, flush Redis, Main down for an hour, a database restart mid-job, a token expiring during playback, an abandoned upload); the provider swap check against real R2 and S3; a security review; load tests. Still open:
+1. **Where does the E2E suite run:** as a separate `npm run test:e2e` against the Compose stack with the api and worker as real processes (built images or `node dist`)? In CI on every PR, nightly, or by hand?
+2. **The edge in E2E:** the local edge-verifier stub = the Cloudflare Worker under `wrangler dev` / workerd in front of MinIO, or a Node stub that applies the same token rules?
+3. **Failure injection:** how far to go: kill -9 of the worker process, `docker compose restart postgres`, `FLUSHDB`, stopping the fake Main for an "hour" (with a shortened retry window), Toxiproxy-style network faults? Which ones must run in CI?
+4. **The provider swap check** (real R2 and real S3): which accounts and buckets, who provides the credentials, and is it a manual release gate like the R2 events test?
+5. **Load testing:** which targets (concurrent uploads, documents per minute, a 2 h 4K video, webhook throughput, API p95), which tool (k6?), and against which environment?
+6. **Security review:** an automated part (dependency audit, a secrets scan, checks that every route needs a token and that no response holds a key or URL) plus a manual checklist? Any external pentest?
+7. **The deferred items:** run the Task 12 real-Cloudflare staging check and the R2 events test in this phase, once the environment exists?
+
+---
+
+## Phase 16 — End-to-end, failure testing and hardening
+
+**Completed:** 2026-12-07 · **Plan task:** 16 · **Milestone:** M5 (Production-ready), done; the real-Cloudflare checks are pending (below)
+
+### Answers that shaped this phase
+- **E2E suite:** `npm run test:e2e` against Compose with the api and the worker from the **built images**. Every PR a smoke run (one document + one ~10 s video); nightly and before each release every flow and every failure scenario; real R2 and Cloudflare by hand (`workflow_dispatch`). Short generated media.
+- **The edge in E2E:** token verification and the path/scope rules in a small shared package, used by the Cloudflare Worker and by a thin Node edge stub (MinIO, S3 client). The Worker keeps its workerd suite; the real Worker + R2 is checked on staging.
+- **Failure scenarios** (nightly, shortened TTLs and retry windows): kill the worker mid-transcode; restart PostgreSQL mid-job; FLUSHDB on Redis; Main down (delivered after recovery; dead + replay); duplicate object events; a token expiring during playback; an abandoned upload; a full disk; Toxiproxy resets mid-download and mid-upload. Expected outcomes and nightly results recorded here.
+- **Provider check (amended):** no S3. R2 is the only production provider; MinIO the stand-in for local, CI and E2E. Nothing is run against real R2 or Cloudflare in this task: the code and tests stay ready, gated by credentials, skipped by default, with instructions.
+- **Load testing:** k6, staging or local only, the first run a recorded baseline: create-upload + complete p95 at 50 req/s (target < 300 ms); documents per minute per worker and queue wait; one 2 h 1080p lecture and one 1 h 4K HDR source per worker size; 1,000 webhook events/min (outbox lag < 10 s); the edge cache hit rate and storage reads moved to the pending manual checks. A capacity sheet in docs/, the k6 scripts in ops/load/.
+- **Security review:** on every PR a dependency audit (fail on high/critical), gitleaks, Trivy, a test that every route rejects unauthenticated calls (health excepted), a test that no response holds storage keys or credentials (presigned upload URLs short-lived and scoped to one upload). Worker hardening: non-root, read-only root filesystem except the temp volume, all capabilities dropped, egress limited. A manual checklist from README §8 per release. An external penetration test recommended before the public launch (not in this task).
+- **Deferred items:** no staging set up here; a "Pending manual checks" list and a release checklist in this file; video stays off in production until they pass.
+
+### Delivered
+- **E2E stack** (`docker-compose.e2e.yml`, project `light-stream-e2e`): the api and the worker from the built images, run hardened (read-only root, no capabilities, uid 1000); their own PostgreSQL (`streaming_e2e_test`), Redis (db 15, prefix `streaming-e2e-test`), MinIO (`streaming-e2e-test-*` buckets) and a Toxiproxy between the worker and MinIO; `worker-small-disk` (a 64 MiB `/work`) for the disk scenario. Short windows in this stack only. Keys and secrets generated per run (`vitest.config.e2e.ts`), passed through the environment.
+- **E2E harness** (test/e2e/support): the global setup (builds the images unless `E2E_BUILD=false`, migrates, creates buckets, removes the stack and saves every container's log to test-results/e2e); `useE2E()` per file: the fake Main (verifies every webhook; `/lms/playback-sessions` renews playback through Streaming), a fake Cloudflare Queues pull API, the Node edge stub; a client calling the API as Main (uploads single and multipart, sessions, admin history) that records every response; a small HLS player that renews on 403; Compose and Toxiproxy helpers; generated media (FFmpeg test sources, sharp, ZIP).
+- **Suites:** `smoke` and `security` (PR tier, `npm run test:e2e:smoke`); `flows` (multipart video with every rendition and the poster, image with variants, ZIP with Main's download name, a disguised `.exe`, a deletion); nine failure scenarios in test/e2e/failures (`npm run test:e2e`).
+- **`edge/shared`** (`streaming-edge-core`): token verification, routes, headers and the whole request handling (`handleDelivery`) behind storage, cache and deny-list interfaces. The Worker (`edge/cloudflare-worker/src/index.ts`) now plugs in R2, the Cache API and KV; **`edge/node-stub`** plugs in an S3 client (MinIO in E2E, R2 in the release check) and no cache; `npm run edge:stub` for local playback. Node tests of the shared code with the token vectors (`npm test`).
+- **Security checks:** `test/security.int-spec.ts` (routes read from the Express router: 401 for no, malformed, Basic and expired tokens; 403 without `streaming:internal`; admin 403 without `streaming:admin`; routes = OpenAPI operations; presigned PUTs scoped and short-lived); `test/e2e/security.e2e-spec.ts` (every route with real assets, errors included, and every webhook scanned for buckets, keys, endpoints, presigned queries, credentials, secrets, DB/Redis URLs and stack traces); `.gitleaks.toml`.
+- **CI** (`.github/workflows`): `ci.yml` gains `security` (npm audit for the service and the Worker, gitleaks over the history) and `images` (build both images with a daily OS-updates stamp, Trivy, `test:e2e:smoke`, artifacts); `nightly.yml` (01:30 UTC, `v*` tags, by hand: `test:e2e` with a result table, `scripts/ci/junit-summary.mjs`); `release-gate.yml` (by hand: the R2 contract suite, the R2 E2E flow, the R2 events test, the edge live check, from the `release-gate` environment).
+- **Hardening:** the images run as uid 1000 (by number), the code is root's, npm and corepack are removed, the base's OS security updates applied; the worker has `WORKER_TEMP_DIR=/work`. The dependency layer is cached (lockfile + schema first). docs/security.md: runtime settings (Kubernetes example), the egress list.
+- **Real Cloudflare, ready but not run:** `npm run test:e2e:r2` (`vitest.config.e2e-r2.ts`, `docker-compose.e2e.r2.yml`: the smoke suite with the api and the worker on R2, cleans up), `npm run test:edge-live` (test/edge.live-spec.ts: playback, cache HIT, range, expiry and renewal, tampering, the KV deny list through Streaming's own adapter), `ops/load/k6/edge-viewers.js`; docs/manual-checks.md.
+- **Load testing:** `npm run load -- <scenario>` (`ops/load/run.ts`): the load stack (`ops/load/docker-compose.load.yml`: production timings, the worker limited to a size), k6 (`ops/load/k6/api-uploads.js`), a fake Main measuring webhook lag, document and video throughput through the API; generated sources (a 2 h lecture and a 1 h 4K HDR10, looped from a short chunk). docs/load-testing.md, docs/capacity.md.
+- **Dependencies:** `cross-spawn` 7.1.2 (in range), `effect` overridden to 3.22.6 (the Prisma CLI pinned 3.20.0), `@nestjs/mau` and the unused `npm run deploy` removed. Prisma's generator gets an explicit `importFileExtension`.
+- **Docs:** ADR 027 (new); ADR 023 amended (the shared package); docs/e2e.md, security.md, security-checklist.md, load-testing.md, capacity.md, manual-checks.md (new); delivery.md, storage-providers.md (R2 the only production provider); README §9 (D17), §12; plan Task 16 rewritten (no S3); CLAUDE.md; .env.example; .gitignore (test-results, ops/load/results).
+
+### Decisions recorded
+- ADR 027: the E2E suite and its tiers, the shared edge package and the Node stub, the failure scenarios, the provider check (R2 only), load testing, the security review and hardening, the real-Cloudflare checks as a manual gate.
+- Choices made within the answers:
+  - **The E2E stack is its own Compose project**, not the dev stack with test databases: restarting PostgreSQL or flushing Redis must never reach a developer's data.
+  - **The edge stub runs in the test process**, not as a container: no extra image, and tests read what it answered (the token never appears in its log).
+  - **The edge package holds the whole request handling**, not only the token and path rules: both edges then answer identically (status, headers, CORS, ranges); only storage, cache and deny list differ.
+  - **Video gets 5 attempts in the E2E stack** (production: 3), so a test can remove a toxic before a rendition runs out.
+  - **The webhook tests compare event types, not their order**: the dispatcher sends events of one asset concurrently and the contract promises no order (docs/webhooks.md); the E2E run showed `processing.started` arriving before `uploaded`.
+  - **The dependency audit covers dev dependencies too** (fails on high/critical). Fixing it removed the unused `@nestjs/mau` (`npm run deploy`).
+  - **The response scan checks presigned upload URLs rather than skipping them**: each expires within the TTL and names exactly its session's object.
+  - **The worker's egress is wider than "storage, DB and Redis"**: Main's webhook URL (the dispatcher runs in the worker) and, when configured, the Cloudflare API and the collector (docs/security.md).
+  - **"Worker sizes" for the local baseline** are Docker CPU and memory limits on one machine; staging repeats them on its real node types.
+
+### Failure scenarios: expected outcomes
+| Scenario | Expected outcome | Test |
+|---|---|---|
+| Worker killed (SIGKILL) mid-transcode, then restarted | Once the lock expires only the interrupted rendition runs again (attempts + 1); finished renditions keep their result; the asset becomes ready; Main gets one `completed` event | failures/worker-crash |
+| PostgreSQL restarts mid-job | Readiness reports it and recovers; failed writes are a transient failure, retried; ready; Main gets all three events | failures/database-restart |
+| FLUSHDB on Redis while one video encodes and one waits | The reconcilers replace every lost job, keeping finished renditions (`recoveryCount` ≥ 1); every asset (and documents and images uploaded after the flush) reaches `ready` | failures/redis-flush |
+| Main down within the retry window | Events stay pending, attempts grow, and arrive (signed, verified) once Main is back | failures/main-down |
+| Main down beyond the retry window | Events go dead; an admin replay delivers them with the same event ids | failures/main-down |
+| Duplicate object events (same message id twice, then another id) and a late complete call | One processing job, one `asset.uploaded`; every message acknowledged; the late complete answers as before | failures/duplicate-object-events |
+| The play token expires while the viewer pauses | The edge answers 403 `expired`; the player renews through Main and plays to the end; the token never appears in the edge's log | failures/token-expiry |
+| An upload abandoned (multipart with one part; a single PUT never sent) | Both `expired` after the TTL; Main gets `asset.expired`; the multipart upload is aborted; nothing left in originals; a late complete is 409 | failures/abandoned-upload |
+| A worker with a 64 MiB scratch disk and a ~30 MB source | The renditions wait (re-checked every 3 s) without using an attempt; the worker stays ready; a worker with room finishes, every rendition on attempt 1 | failures/disk-full |
+| Storage connections cut mid-download (256 KiB) and mid-upload (64 KiB) | The attempt fails as transient (never as a broken file); once the network is back the retry succeeds; ready | failures/storage-faults |
+
+### Pending manual checks (owner: you)
+Ready to run, gated by credentials, skipped by default; how to run each: [docs/manual-checks.md](docs/manual-checks.md) (or the **Release gate** workflow). Nothing was set up or run against real R2 or Cloudflare in this phase.
+1. **R2 events opt-in test** (Task 6): `npm run test:r2-events`.
+2. **Real Cloudflare zone** (Task 12): Worker deploy (`wrangler deploy --env staging`), playback, cache hit, token expiry and renewal, deny list: `npm run test:edge-live`, then one playback through the LMS.
+3. **R2 storage contract tests + one E2E flow against the real R2 bucket**: `npm run test:storage` (R2 env) and `npm run test:e2e:r2`.
+4. **Load test items that need the real edge** (cache hit rate after warm-up, target > 95 %; storage reads): `ops/load/k6/edge-viewers.js`; record them in docs/capacity.md.
+
+**The video pipeline stays OFF in production until these pass** (unchanged from Task 10, ADR 021).
+
+### Release checklist
+Every gate, for each production release:
+1. **CI green on the release commit** (`ci.yml`): lint, unit, integration (with `security.int-spec`), build, `openapi:check`, migrations match the schema, the edge Worker suite; `security` (npm audit, gitleaks); `images` (Trivy on both images, the smoke E2E and the response scan).
+2. **The full E2E suite green on the release commit**: the `nightly.yml` run of the `v*` tag (every flow and failure scenario).
+3. **[docs/security-checklist.md](docs/security-checklist.md) ticked** for the release (or a written exception).
+4. **Migrations applied** with `npm run db:migrate` before the new version starts (never on boot).
+5. **The edge Worker deployed** to the environment with the current `DELIVERY_KEYS`, if its code or keys changed.
+6. **Load baseline current**: re-run `npm run load` on staging when worker sizes, the encoding ladder or the pipelines change, and update docs/capacity.md.
+7. **Main's side ready** for what the release needs (the "Work needed on Main's side" items, e.g. the token `scope` claim, webhook verification, `traceparent`).
+8. **First production week:** GC and the orphan sweep in dry run (`ASSET_GC_DRY_RUN`, `ORPHAN_DRY_RUN`), logs reviewed before turning deletion on (Tasks 13, 14).
+9. **Enabling video in production** (`PIPELINE_VIDEO_ENABLED=true`): only after the four pending manual checks above pass.
+10. **Before the public launch:** an external penetration test of the whole platform (below).
+
+### External penetration test
+Recommended once for the whole platform (Main, Streaming and the edge) before the public launch, by an outside firm, with the staging environment and the security checklist as input. Not in scope for this task.
+
+### Load baseline (local, first run)
+Details and conditions: [docs/capacity.md](docs/capacity.md). One laptop (8 CPUs, 3.75 GB for Docker), every service on it; staging repeats these on its node types.
+
+| Scenario | Result | Target |
+|---|---|---|
+| Create-upload + complete at 50 req/s (25 uploads/s, 3 min) | p95 701 / 1,045 ms (worker processing); 447 / 528 ms (worker stopped); medians 21–39 ms; 0 errors | p95 < 300 ms: **missed locally** |
+| The same at 12 req/s (6 uploads/s, 5 min) | p95 54 / 56 ms | |
+| Documents (300 × 2.1 MB PDF) | 529/min (2 CPU), 568/min (4 CPU); longest queue wait 11–12 s | baseline |
+| Webhooks, ~1,000 events/min (5 min) | 1,073/min; lag p50 0.55 s, p95 1.0 s, max 2.8 s; none twice | lag < 10 s: met |
+| 2 h 1080p lecture (2 and 4 CPUs), 1 h 4K HDR10 (4 CPUs) | running at the time of writing; the 1080p rendition encodes at ~1.07× real time on 2 CPUs; results in docs/capacity.md | baseline |
+| Edge cache hit rate, R2 reads | pending (real edge) | > 95 % |
+
+### Nightly results
+The full tier (`npm run test:e2e`), recorded when it changes. CI's nightly runs will add rows once the workflows run on GitHub.
+
+| Date | Where | Result | Notes |
+|---|---|---|---|
+| 2026-12-06 | local (Docker Desktop, Windows) | 15 of 19 | both smoke tests: `ECONNRESET` on the test host's connection (not seen since); two test bugs: MinIO lists in-progress multipart uploads only by exact key, and a missing wait for the third webhook. Re-running those files showed a third: a test expecting webhook order |
+| 2026-12-06 | local | 19 of 19 | after the fixes |
+
+### Verification
+- `npm run test:e2e` (the full tier, built images, local Docker Desktop): **19 of 19** in 12 files (Nightly results, above), the PR tier (smoke + security) among them.
+- `npm test`: **976 of 976** (50 new: the shared edge rules under Node with the token vectors and the handler with an in-memory bucket; the dispatcher's pacing (unchanged)). `npm run test:int`: **304 of 304** (8 new in `security.int-spec.ts`). `npm run test:edge`: 95 of 95 (the Worker on the shared package, unchanged tests). `npm run test:storage`: 35 of 35. `npm run test:e2e:r2`, `npm run test:edge-live` and `npm run test:r2-events` skip without credentials, as intended.
+- `npm run lint` (no warnings, now also edge/shared, edge/node-stub, ops/load), Prettier, `tsc` (root and the Worker), `npm run build`, `wrangler deploy --dry-run` (the Worker bundles the shared package), `npm run openapi:check` (no API change), `prisma migrate diff` (no drift).
+- `npm audit --audit-level=high`: 0 high or critical (2 low, `minimatch` in `@nestjs/cli`); the edge Worker: 0. gitleaks over the history with `.gitleaks.toml`: no leaks (the working tree's only finding is the git-ignored dev key in `.keys/`). Trivy on both rebuilt images: 0 fixable high or critical.
+- **ffprobe and network faults:** a server that cuts or resets the connection after 4 KiB–400 KiB makes ffprobe fail with "Operation timed out" (Linux build in the worker image) or "Error number -138" (Windows): both classified as transient, never as a corrupt file. The Toxiproxy scenario hit the rendition downloads ("aborted") and uploads ("read ECONNRESET"): transient, retried.
+
+### Problems found and fixed during the phase
+- **A false webhook-lag reading:** the first webhook load runs showed minutes of lag and timeouts ("No response within 10000 ms"; every event delivered in the end, 41 twice). The cause was the load runner: it ran k6 synchronously, which froze its own event loop, where the fake Main lives, for the whole run. k6 now runs asynchronously. A dispatcher change made on the first reading (re-poll at once after a full batch) was reverted once the cause was clear; a unit test pins the dispatcher's pacing. Measured again: 5,400 events, 1,073/min, lag p95 1.0 s, none twice ([docs/capacity.md](docs/capacity.md)).
+- **Dependency advisories:** the Prisma CLI, an optional peer of `@prisma/client` that npm keeps in the production tree, brought `effect` (high) and `cross-spawn` (critical) into the images: `cross-spawn` updated in range, `effect` overridden to 3.22.6 (the CLI still works: generate, migrate diff); `@nestjs/mau` (`tmp`, `undici`, high), behind the unused `npm run deploy`, removed.
+- **Image scan:** Debian packages behind on security updates (libpam, libzstd, zlib) and npm's own bundled `tar`: the runtime stage now applies the updates and removes npm and corepack.
+- **The image's Prisma client imported `.ts` files**: with the dependency layer cached (lockfile and schema copied first), `prisma generate` ran without a `tsconfig.json` and chose `.ts` extensions; the generator now sets `importFileExtension = "js"` explicitly.
+- **gitleaks** flagged test fixtures and the NestJS starter README's badge token in the first commit: allowlisted by exact value, file or commit (`.gitleaks.toml`).
+- **Windows reserves port ranges** above 49152 (Hyper-V): the E2E host ports moved to 43000–48474.
+- **Tests that assumed an order of webhooks**: the dispatcher sends one asset's events concurrently and the contract promises no order (`processing.started` arrived before `uploaded`); the tests compare event types as sets.
+- **MinIO lists in-progress multipart uploads only for an exact key**: the abandoned-upload test checks the upload by its key and upload id (`ListParts`).
+- **The route enumeration** saw Nest's middleware mounts (every HTTP verb on `/internal` and `/health/*`) as routes: only single-method routes are endpoints.
+- **MinIO's dev secret equals its key id**, which every presigned URL carries in `X-Amz-Credential` by design: the scan takes the key id out before looking for the secret.
+- **Load runner:** k6 exits 99 when a target is missed (kept as a result: the first run is a baseline); its token key id now matches the E2E client's.
+- Shell quoting (backticks, backslashes, `$'` in replacement strings) damaged several patches (the Dockerfile, a test helper, a doc line, the gitleaks config); each was caught and redone with the editor.
+
+### Known gaps
+- **Real Cloudflare not exercised** (the pending manual checks above): R2, the Queue, the deployed Worker on a zone, the edge cache.
+- **The CI workflows have not run on GitHub yet** (nothing was pushed): the `security` and `images` jobs, `nightly.yml` and `release-gate.yml` were checked locally piece by piece (gitleaks, Trivy, the E2E suite, the audits), not as workflows. The first run may need small fixes (action versions, the GHA cache, `host-gateway` on the runner).
+- **The load baseline comes from one laptop** (everything on 8 shared CPUs, no network between services): staging must repeat it on its node types before production is sized. The API's p95 at 50 req/s misses the 300 ms target here (0.45–1.0 s; medians 20–40 ms), even with the worker stopped: measure and profile it on staging.
+- **One unexplained flake:** in the first full E2E run, both smoke tests failed with `ECONNRESET` on the test process's connection to Docker's published port (Windows); not seen in the two full runs since. Watch the nightly results.
+- **Egress limits are documented, not enforced** in the E2E stack (the fakes on the host need `host.docker.internal`); Kubernetes manifests are not in the repo (examples in docs/security.md).
+- **Faults are injected between the worker and storage only** (Toxiproxy); the api's storage calls and the DB and Redis connections are covered by the restart and flush scenarios, not by partial network faults.
+- **The edge stub has no cache**: cache behaviour is tested in workerd (Miniflare) and by the live check.
+
+### Open questions (after the plan)
+1. **Staging:** when is it set up (Cloudflare zone, R2 buckets, Queue, KV, the Worker), and who fills the `release-gate` environment's secrets?
+2. **Production worker sizes:** which node types, given the capacity sheet; one video per worker, or more on bigger nodes (`JOB_VIDEO_CONCURRENCY`)?
+3. **Nightly results:** keep recording them in this file, or rely on the workflow's artifacts and summaries?
+4. **The penetration test:** which vendor, and when, relative to the public launch?
+
+---
+
 ## Work needed on Main's side
 
 Things the Main (.NET) team must do for the integration. This list grows with each phase.
@@ -2024,3 +2240,16 @@ Full guide: `docs/delivery.md`; the token spec: ADR 023 §1; test vectors: `docs
 3. **Single-PUT uploads are confirmed even if Main's complete call is lost** (after about 10 min); Main still sees the normal `asset.uploaded` and processing events. Multipart uploads still need the complete call.
 4. **Tombstones are purged after 90 days:** `GET` of a deleted asset then answers 404.
 5. **Regenerate the typed client:** `retryAsset` is implemented (no longer `planned`).
+
+### From Phase 15: observability
+1. **Enable OpenTelemetry in Main** so its `HttpClient` sends W3C `traceparent` (and `tracestate`) to Streaming on every `/internal/v1` call (.NET: `OpenTelemetry.Instrumentation.Http`, W3C propagation is the default). **Keep sending `X-Correlation-Id`**: both travel together.
+2. **Continue the trace from the webhook's `traceparent`** when handling a Streaming event (extract it with the W3C propagator and start the handler's span as its child). Its trace id is the one Main sent with the call that started the work (e.g. the upload's complete call), so one upload is one trace from Main's request to Main's webhook handler. Events written before this release have none.
+3. **Sampling:** Streaming follows Main's decision for traces Main starts (parent-based); for its own it keeps 10 % in production. Sample at least as much on Main's side as you want to see end to end.
+4. **New admin endpoints** for Main's admin backend (tokens with `streaming:admin`): asset history, assets by status and errorCode, queues, outbox, maintenance status and run-now (docs/observability.md). **Regenerate the typed client:** 6 new operations, nothing existing changed.
+5. **`X-Correlation-Id` on processing webhooks** is now Main's id from the call that started the work (it was the event id for events a worker step wrote).
+
+### From Phase 16: end-to-end tests and hardening
+1. **Webhooks arrive out of order, and a request that times out is sent again** even if Main processed it. The E2E suite saw one asset's `processing.started` arrive before its `uploaded`; a load run in which the fake Main stalled saw 41 events delivered twice. Apply events by `assetVersion` and drop repeated `eventId`s, as docs/webhooks.md says; Streaming will not order them.
+2. **The LMS player must renew on 403 `expired`** through Main and continue from the same position. The E2E suite proves Streaming's side (the edge refuses, a fresh session plays on); the player's part is Main's.
+3. **The penetration test covers the whole platform** (Main, Streaming, the edge): plan it together before the public launch.
+4. **Video in production waits for the real-Cloudflare checks** (PROJECT.md, pending manual checks): until then video uploads are accepted and wait in their queue.

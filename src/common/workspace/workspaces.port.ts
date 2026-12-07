@@ -16,6 +16,9 @@ export abstract class Workspaces {
   /** Bytes free for this process on the workspace volume. */
   abstract freeBytes(): Promise<number>;
 
+  /** The workspace volume: bytes free for this process, and its size (the disk gauges). */
+  abstract usage(): Promise<{ freeBytes: number; totalBytes: number }>;
+
   /** A fresh, empty directory for one job. */
   abstract open(label: string): Promise<Workspace>;
 

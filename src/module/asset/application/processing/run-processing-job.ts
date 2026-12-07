@@ -8,6 +8,7 @@ import { ProcessingJobRepository } from '../ports/processing-job.repository.js';
 import { JobDeferral } from '../../../../common/jobs/job-errors.js';
 import { PipelineHandlers } from './pipeline-handlers.js';
 import { PipelineSettings } from './pipeline-settings.js';
+import { ProcessingMetrics } from './processing-metrics.js';
 import { isPipeline } from './processing-queues.js';
 
 /** The job names a pipeline the worker has no handler for. A deployment error, not the file's. */
@@ -42,6 +43,7 @@ export class RunProcessingJob {
     private readonly settings: PipelineSettings,
     private readonly transaction: TransactionRunner,
     private readonly clock: Clock,
+    private readonly metrics: ProcessingMetrics,
   ) {}
 
   async execute(run: JobRun): Promise<void> {
@@ -74,17 +76,19 @@ export class RunProcessingJob {
       return;
     }
 
-    await this.transaction.run(async () => {
+    const succeeded = await this.transaction.run(async () => {
       const job = await this.jobs.findById(run.id);
       if (job?.status !== 'running') {
         this.logger.warn(
           `Job ${run.id} finished its work but is ${job?.status ?? 'gone'} in the database; leaving it`,
         );
-        return;
+        return false;
       }
       job.succeed(this.clock.now());
       await this.jobs.save(job);
+      return true;
     });
+    if (succeeded) this.metrics.jobSucceeded(pipeline);
   }
 
   /** The asset to process, or `null` when there is nothing to run. */

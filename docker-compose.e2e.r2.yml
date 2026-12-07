@@ -1,0 +1,21 @@
+# Overlay for the R2 release check (ADR 027 §4, docs/manual-checks.md): the E2E stack with the
+# api and the worker on a real Cloudflare R2 bucket instead of MinIO, by configuration only.
+# Used by `npm run test:e2e:r2` (vitest.config.e2e-r2.ts) together with docker-compose.e2e.yml.
+# The credentials come from the environment (CI secrets); never from a file in git.
+x-r2-storage: &r2-storage
+  STORAGE_ENDPOINT: ${E2E_R2_ENDPOINT:?set E2E_R2_ENDPOINT}
+  STORAGE_PRESIGN_ENDPOINT: ${E2E_R2_ENDPOINT:?set E2E_R2_ENDPOINT}
+  STORAGE_REGION: auto
+  STORAGE_FORCE_PATH_STYLE: 'false'
+  STORAGE_ACCESS_KEY_ID: ${E2E_R2_ACCESS_KEY_ID:?set E2E_R2_ACCESS_KEY_ID}
+  STORAGE_SECRET_ACCESS_KEY: ${E2E_R2_SECRET_ACCESS_KEY:?set E2E_R2_SECRET_ACCESS_KEY}
+  STORAGE_ORIGINALS_BUCKET: ${E2E_R2_BUCKET:?set E2E_R2_BUCKET}
+  STORAGE_OUTPUTS_BUCKET: ${E2E_R2_OUTPUTS_BUCKET:-${E2E_R2_BUCKET}}
+
+services:
+  api:
+    environment:
+      <<: *r2-storage
+  worker:
+    environment:
+      <<: *r2-storage

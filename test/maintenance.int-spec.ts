@@ -15,6 +15,8 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { IdGenerator } from '../src/common/id/id-generator.js';
+import { NoopMetrics } from '../src/common/telemetry/metrics.port.js';
+import { NoopTracing } from '../src/common/telemetry/tracing.port.js';
 import { LockPort } from '../src/common/locks/lock.port.js';
 import { StoragePort } from '../src/common/storage/storage.port.js';
 import type { Env } from '../src/config/env.schema.js';
@@ -33,7 +35,7 @@ import type { AssetType } from '../src/module/asset/domain/asset-status.js';
 import { ObjectKeys } from '../src/module/asset/domain/object-keys.js';
 import { pipelineSettingsFromEnv } from '../src/module/asset/infrastructure/pipeline-settings.from-env.js';
 import { videoSettingsFromEnv } from '../src/module/asset/infrastructure/video-settings.from-env.js';
-import { MaintenanceJobConsumer } from '../src/module/asset/interfaces/jobs/maintenance-job.consumer.js';
+import { MaintenanceJobConsumer } from '../src/module/maintenance/interfaces/maintenance-job.consumer.js';
 import { ProcessingJobConsumer } from '../src/module/asset/interfaces/jobs/processing-job.consumer.js';
 import {
   MaintenanceSchedulerSettings,
@@ -254,6 +256,8 @@ describe('Maintenance and reconciliation', () => {
           leaseMs: 30_000,
         } satisfies MaintenanceSchedulerSettings,
         new SchedulerRegistry(),
+        new NoopMetrics(),
+        new NoopTracing(),
       );
     return { calls, instance };
   }

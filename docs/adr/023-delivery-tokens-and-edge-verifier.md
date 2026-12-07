@@ -1,6 +1,8 @@
 # 023 — Delivery tokens, URL scheme, edge verifier and deny list
 
-- Status: accepted
+- Status: accepted; amended by ADR 027 (Task 16): the edge's rules (token verification,
+  path and scope rules, request handling) moved to the shared package `edge/shared`, used by
+  the Worker and by the Node edge stub of the E2E suite
 - Date: 2026-12-05
 - Task: 12 (plan Task 12, README §5.3, §5.4, §7.4, §11)
 - Builds on: ADR 012 (buckets, keys, immutable cache headers), ADR 021 (relative playlist

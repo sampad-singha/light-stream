@@ -3,6 +3,7 @@ import { Clock } from '../../../common/clock/clock.js';
 import { ConcurrencyConflictError } from '../../../common/errors/domain-error.js';
 import { IdGenerator } from '../../../common/id/id-generator.js';
 import { RequestContext } from '../../../common/request-context/request-context.js';
+import { Tracing } from '../../../common/telemetry/tracing.port.js';
 import type { Prisma } from '../../../generated/prisma/client.js';
 import { TransactionalPrisma } from '../../../lib/database/transactional-prisma.js';
 import { AssetRepository } from '../application/ports/asset.repository.js';
@@ -28,6 +29,7 @@ export class PrismaAssetRepository extends AssetRepository {
     private readonly prisma: TransactionalPrisma,
     private readonly ids: IdGenerator,
     private readonly clock: Clock,
+    private readonly tracing: Tracing,
   ) {
     super();
   }
@@ -202,6 +204,8 @@ export class PrismaAssetRepository extends AssetRepository {
     const now = this.clock.now();
     // The request that caused the change (an API call); none for the worker's own work.
     const correlationId = RequestContext.correlationId() ?? null;
+    // The trace of the request or job making the change: the webhook continues it (ADR 026).
+    const trace = this.tracing.currentCarrier();
     await this.prisma.db.outboxEvent.createMany({
       data: events.map((e) => ({
         id: this.ids.generate('evt'),
@@ -212,6 +216,8 @@ export class PrismaAssetRepository extends AssetRepository {
         payload: eventData(e) as Prisma.InputJsonObject,
         occurredAt: e.occurredAt,
         correlationId,
+        traceParent: trace.traceparent ?? null,
+        traceState: trace.tracestate ?? null,
         nextAttemptAt: e.occurredAt,
         deliveryStartedAt: e.occurredAt,
         createdAt: now,

@@ -40,6 +40,10 @@ const DOMAIN_STATUS: Readonly<Record<string, number>> = {
   INVALID_PART_NUMBER: HttpStatus.BAD_REQUEST,
   INVALID_OBJECT_KEY: HttpStatus.BAD_REQUEST,
   INVALID_STORAGE_REQUEST: HttpStatus.BAD_REQUEST,
+  // Admin maintenance (ADR 026).
+  MAINTENANCE_JOB_NOT_FOUND: HttpStatus.NOT_FOUND,
+  MAINTENANCE_JOB_RUNNING: HttpStatus.CONFLICT,
+  DRY_RUN_NOT_SUPPORTED: HttpStatus.BAD_REQUEST,
   // Raised only by a bug in our own code, never by a caller's input.
   MISSING_ERROR_CODE: HttpStatus.INTERNAL_SERVER_ERROR,
 };

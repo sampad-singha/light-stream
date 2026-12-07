@@ -1,0 +1,82 @@
+name: Nightly E2E
+
+# The full E2E tier (ADR 027 §1): every flow (video, document, image, generic file) and every
+# failure scenario, against the built images. Nightly, before each release (a `v*` tag), and
+# by hand. Record each night's result in PROJECT.md's "Nightly results" when it changes.
+on:
+  schedule:
+    - cron: '30 1 * * *' # 01:30 UTC
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      E2E_BUILD: 'false'
+      LOG_LEVEL: warn
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: docker/setup-buildx-action@v4
+
+      - id: stamp
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the api image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: api
+          tags: light-stream-api:e2e
+          load: true
+          build-args: OS_UPDATES_STAMP=${{ steps.stamp.outputs.date }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build the worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: worker
+          tags: light-stream-worker:e2e
+          load: true
+          build-args: OS_UPDATES_STAMP=${{ steps.stamp.outputs.date }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+      - run: npm ci
+        env:
+          DATABASE_URL: postgresql://build:build@localhost:5432/build
+
+      - name: Install FFmpeg (sample media on the runner)
+        run: |
+          id=$(docker create mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9)
+          sudo docker cp "$id:/ffmpeg" /usr/local/bin/ffmpeg
+          docker rm "$id"
+
+      - name: E2E, full tier (flows + failure scenarios)
+        run: npm run test:e2e
+
+      - name: Summary
+        if: always()
+        run: node scripts/ci/junit-summary.mjs test-results/e2e/junit.xml "E2E, full tier"
+
+      - name: Keep the E2E report and container logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-full
+          path: test-results/e2e
+          if-no-files-found: ignore

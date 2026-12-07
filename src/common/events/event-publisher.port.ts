@@ -8,6 +8,14 @@ export interface OutgoingEvent {
   /** Sent as `X-Correlation-Id`: the request that caused the change, or the event id. */
   readonly correlationId: string;
   readonly envelope: Readonly<Record<string, unknown>>;
+  /**
+   * Sent as W3C `traceparent` / `tracestate` (ADR 026): Main continues the trace of the change
+   * that wrote the event. Absent for events written before Task 15.
+   */
+  readonly trace?: {
+    readonly traceparent?: string;
+    readonly tracestate?: string;
+  };
 }
 
 /**

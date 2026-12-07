@@ -107,7 +107,7 @@ export async function verifyToken(
   const key = options.keys.get(kid);
   if (!key) return fail('unknown_key');
 
-  let signature: Uint8Array;
+  let signature: Uint8Array<ArrayBuffer>;
   try {
     signature = fromBase64Url(signaturePart);
   } catch {
@@ -162,7 +162,7 @@ function parseClaims(record: Record<string, unknown>): DeliveryClaims | null {
   };
 }
 
-export function fromBase64Url(value: string): Uint8Array {
+export function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
   const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
   const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
   const binary = atob(padded);

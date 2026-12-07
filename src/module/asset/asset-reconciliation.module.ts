@@ -6,6 +6,7 @@ import { AssetModule } from './asset.module.js';
 import { ConfirmMissedUploads } from './application/maintenance/confirm-missed-uploads.js';
 import { AssetMaintenanceSettings } from './application/maintenance/maintenance-settings.js';
 import { PurgeTombstones } from './application/maintenance/purge-tombstones.js';
+import { ProcessingMetrics } from './application/processing/processing-metrics.js';
 import { RecoverLostWork } from './application/maintenance/recover-lost-work.js';
 import { SweepOrphanObjects } from './application/maintenance/sweep-orphan-objects.js';
 import { ProcessingModule } from './processing.module.js';
@@ -49,6 +50,8 @@ import { UploadModule } from './upload.module.js';
         };
       },
     },
+    // Worker only, like this module: the api exports no processing metrics.
+    ProcessingMetrics,
     RecoverLostWork,
     ConfirmMissedUploads,
     SweepOrphanObjects,

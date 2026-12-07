@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { parseRoute } from '../src/routes.js';
-import { importKeys, verifyToken, type DeliveryRequest } from '../src/token.js';
+import { parseRoute } from '../../shared/src/routes.js';
+import { importKeys, verifyToken, type DeliveryRequest } from '../../shared/src/token.js';
 import { VECTORS } from './support/sign.js';
 
 describe('delivery token v1: the shared vectors (docs/delivery-token-vectors.json)', () => {

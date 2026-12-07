@@ -64,6 +64,12 @@ export class HttpWebhookPublisher extends EventPublisher {
           [WEBHOOK_HEADERS.eventId]: event.eventId,
           [WEBHOOK_HEADERS.eventType]: event.eventType,
           [WEBHOOK_HEADERS.correlationId]: event.correlationId,
+          ...(event.trace?.traceparent
+            ? { traceparent: event.trace.traceparent }
+            : {}),
+          ...(event.trace?.tracestate
+            ? { tracestate: event.trace.tracestate }
+            : {}),
         },
         body,
       });

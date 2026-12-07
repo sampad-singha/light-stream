@@ -5,6 +5,7 @@ import { TransactionRunner } from '../../../../../common/transaction/transaction
 import { ProcessingJobRepository } from '../../ports/processing-job.repository.js';
 import { ProcessingTaskRepository } from '../../ports/processing-task.repository.js';
 import { PipelineRunner } from '../pipeline-runner.js';
+import { ProcessingMetrics } from '../processing-metrics.js';
 import { FinalizeStep } from '../steps/finalize.step.js';
 import { MasterPlaylistStep } from './master-playlist.step.js';
 import { PosterStep } from './poster.step.js';
@@ -34,6 +35,7 @@ export class RunVideoFinalize {
     private readonly finalizing: FinalizeStep,
     private readonly transaction: TransactionRunner,
     private readonly clock: Clock,
+    private readonly metrics: ProcessingMetrics,
   ) {}
 
   async execute(run: JobRun): Promise<void> {
@@ -66,12 +68,14 @@ export class RunVideoFinalize {
         signal: run.signal,
       },
     );
-    await this.transaction.run(async () => {
+    const succeeded = await this.transaction.run(async () => {
       const current = await this.jobs.findById(jobId);
-      if (current?.status !== 'running') return;
+      if (current?.status !== 'running') return false;
       current.succeed(this.clock.now());
       await this.jobs.save(current);
+      return true;
     });
+    if (succeeded) this.metrics.jobSucceeded('video');
     this.logger.log(`Job ${jobId}: the video is ready`);
   }
 }

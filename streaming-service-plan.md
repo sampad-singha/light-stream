@@ -362,18 +362,17 @@
 
 **Goal:** You can see what is happening and fix it without SSH.
 
-**Architectural decisions**
-- Structured logs with `correlationId`, `assetId` and `jobId` on every line.
-- Metrics through a `MetricsPort` (Prometheus or OpenTelemetry adapter):
-  - queue depth and age per queue
-  - job duration per step
-  - failure rate by `errorCode`
-  - outbox lag
-  - webhook delivery failures
-  - free disk per worker
-- Tracing: OpenTelemetry spans across the API, the job and the outbound webhook.
-- Admin endpoints (internal auth): retry an asset, replay webhooks, view job and step history for an asset.
-- Alerts are defined as config or docs: queue age over threshold, failure spike, outbox lag, and dead events.
+**Architectural decisions** (ADR 026, docs/observability.md)
+- **Logs:** JSON to stdout with `trace_id`, `span_id`, `service.name`, `service.version`, `deployment.environment`, and `correlationId`, `assetId`, `jobId` where known. Redacted on every line: URL query strings (presigned URLs), delivery tokens, Authorization values, webhook signatures, keys and configured secrets.
+- **Metrics** through a `MetricsPort` on the OpenTelemetry SDK; exporter by config: Prometheus (default; `/metrics` on each runtime's **health port**, never the API port; optional bearer token) or OTLP. One metric catalog, used by the code, the alert rules and the dashboard:
+  - queue depth and oldest waiting job per queue
+  - step duration, jobs by outcome, failures by `errorCode` and kind (permanent, transient, lost)
+  - outbox lag and dead events; webhook attempts and 401/403/404 answers
+  - free disk per worker, readiness, maintenance runs and last success, the object-event DLQ depth
+- **Tracing:** OpenTelemetry, OTLP to a collector, parent-based sampling (1.0 staging, 0.1 production). W3C `traceparent` (+ baggage) from Main; the trace rides in BullMQ job data and on outbox rows, and goes out with the webhook: one upload is one trace, from Main's request to the webhook. `X-Correlation-Id` stays.
+- **Admin endpoints** (`streaming:admin`, paginated): asset history (jobs, steps with times, attempts, errors, tasks, references, events with delivery state); assets by status and `errorCode`; maintenance status and run-now through the same lease (with dryRun where the job has one); queues; the outbox. No raw SQL or Redis.
+- **Alerts** as Prometheus rules in ops/alerts (severity `page` or `ticket`, a runbook line): every `ALERT` log line becomes a metric and a rule; queue wait (document/image > 10 min, video > 1 h), failure spike (> 5 % and ≥ 5 in 15 min, permanent excluded), outbox lag > 10 min, dead events, a 401/403/404 streak, DLQ depth, `PROCESSING_LOST`, worker disk < 20 % / < 10 %, a worker not ready for 5 min, a maintenance job not finished within 3 intervals.
+- **Dashboard:** one Grafana overview in ops/dashboards, loaded by the optional `observability` Compose profile (collector, Prometheus, Grafana, Jaeger).
 
 **Done when:** one asset's full lifecycle can be traced from upload to `ready` in logs and traces, and the metrics endpoint shows every listed series.
 
@@ -383,26 +382,16 @@
 
 **Goal:** Prove the system survives real-world failure before production.
 
-**Architectural decisions**
-- E2E suite on Compose (MinIO, Postgres, Redis, a fake Main, and a local edge-verifier stub). It covers the full flow for video, document and image.
-- Failure scenarios must pass:
-  - Kill a worker during transcoding.
-  - Deliver duplicate object events.
-  - Flush Redis.
-  - Take Main down for an hour.
-  - Restart the database mid-job.
-  - Expire a token during playback.
-  - Abandon an upload.
-- Provider swap check: run the storage contract tests (Task 3) and one E2E flow against real R2 and against real S3, changing config only.
-- Security review:
-  - No provider credentials ever reach clients.
-  - Every internal route is authenticated.
-  - Presigned URLs have short TTLs.
-  - File type is verified from the bytes.
-  - Webhook signatures are verified.
-- Load test: concurrent uploads plus playback token issuing. Record a capacity baseline per worker size.
+**Architectural decisions** (ADR 027, docs/e2e.md, docs/security.md, docs/load-testing.md)
+- **E2E suite** (`npm run test:e2e`) on its own Compose stack: the api and the worker from the **built images**, their own PostgreSQL, Redis and MinIO, a Toxiproxy; a fake Main, a fake Cloudflare Queues API and a Node edge stub in the test process. Short generated media. Tiers: every PR a smoke run (one document + one ~10 s video, plus the response scan); nightly and before each release every flow (video, document, image, generic file) and every failure scenario; by hand the real R2 and Cloudflare checks.
+- **The edge's rules in one package** (`edge/shared`: token verification, path and scope rules, request handling), used by the Cloudflare Worker (R2, Cache API, KV) and the Node edge stub (S3 client, MinIO). The Worker keeps its workerd suite.
+- **Failure scenarios** (nightly, short windows in the E2E stack only): kill the worker mid-transcode; restart PostgreSQL mid-job; FLUSHDB on Redis; Main down (delivered after recovery; dead events replayed); duplicate object events; a token expiring during playback (renewed through Main); an abandoned upload; a full worker disk; storage connections reset mid-download and mid-upload (Toxiproxy). Expected outcomes and nightly results in PROJECT.md.
+- **Provider check:** R2 is the only production provider; MinIO is the stand-in for local, CI and E2E. The R2 storage contract tests and one E2E flow by configuration only, ready to run, gated by credentials, run by hand.
+- **Load tests** (k6, `ops/load/`, staging or local only, never production; the first run is a recorded baseline): create-upload + complete at 50 req/s (p95 target < 300 ms); documents per minute per worker and queue wait; a 2 h 1080p lecture and a 1 h 4K HDR source per worker size; 1,000 webhook events/min (outbox lag < 10 s); edge cache hit rate and storage reads (needs the real edge). A capacity sheet in docs/capacity.md.
+- **Security review:** on every PR a dependency audit (fails on high/critical), a secrets scan (gitleaks), an image scan (Trivy), a test that every route rejects unauthenticated calls (health excepted), and a test that no response holds storage keys or credentials (presigned upload URLs checked: short-lived, one upload). Hardened images (non-root, read-only root filesystem but the temp volume, no capabilities, egress limited). A manual checklist (docs/security-checklist.md) per release. An external penetration test of the whole platform recommended before the public launch.
+- **Real Cloudflare (pending manual checks):** the R2 events test, the real-zone Worker checks, the R2 provider check and the edge load measurements. The video pipeline stays off in production until they pass.
 
-**Done when:** every scenario passes, the provider-swap check passes, and the results are recorded in `docs/`.
+**Done when:** every failure scenario passes against the built images, the security checks run on every PR, the load baseline and capacity sheet are recorded in `docs/`, and the real-Cloudflare checks are ready to run with a release checklist.
 
 ---
 

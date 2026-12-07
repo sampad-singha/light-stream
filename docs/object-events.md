@@ -46,8 +46,9 @@ This is infrastructure config, not app code. Replace the names; the examples use
      (`OBJECT_EVENTS_BATCH_SIZE`, `OBJECT_EVENTS_VISIBILITY_TIMEOUT_SECONDS`). Keep them in line
      with these flags.
    - A message that fails 5 times goes to the DLQ. **Nothing consumes the DLQ**:
-     - Alert on its backlog (Cloudflare dashboard → Queues → the DLQ; app-side alerting comes
-       in Task 15).
+     - Its backlog is a metric with an alert: set `CLOUDFLARE_DLQ_QUEUE_ID` (the token needs
+       Queues read) and the worker exports `streaming_object_events_dlq_messages`
+       (docs/observability.md).
      - The Task 14 reconciler confirms any single-PUT upload whose event ended up there.
    - Cloudflare's pull-consumer page doesn't mention the DLQ, while the consumer API and
      `wrangler` support it. Confirm once per account that a message failing 5 times appears in

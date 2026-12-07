@@ -37,6 +37,21 @@ export interface JobFlow {
   children: readonly JobToEnqueue[];
 }
 
+/** What a queue holds now (ADR 026): for the queue gauges and the admin view. */
+export interface QueueStats {
+  readonly queue: JobQueueName;
+  readonly waiting: number;
+  readonly active: number;
+  readonly delayed: number;
+  /** Failed for good and still kept (`JOB_KEEP_FAILED`). */
+  readonly failed: number;
+  /**
+   * When the oldest waiting job was added, or last started if it ran before (a retry):
+   * `null` when nothing waits.
+   */
+  readonly oldestWaitingSince: Date | null;
+}
+
 /** Port: puts jobs on queues. Both runtimes use it. */
 export abstract class JobQueue {
   /** Resolves once the queue holds the job (or already held it). */
@@ -57,6 +72,9 @@ export abstract class JobQueue {
    * `enqueue` would leave as is): the finished one is removed first. A live one is left alone.
    */
   abstract requeue(job: JobToEnqueue): Promise<void>;
+
+  /** Counts by state and the oldest waiting job. Reads Redis only. */
+  abstract stats(queue: JobQueueName): Promise<QueueStats>;
 }
 
 /** A job as handed to a consumer. */

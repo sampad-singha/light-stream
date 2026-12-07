@@ -52,8 +52,10 @@ export class SweepOrphanObjects {
     private readonly clock: Clock,
   ) {}
 
-  async execute(): Promise<OrphanReport> {
-    const { graceMs, dryRun, maxPerRun } = this.settings.orphans;
+  /** `dryRun` overrides ORPHAN_DRY_RUN for this run (an admin run-now, ADR 026). */
+  async execute(options: { dryRun?: boolean } = {}): Promise<OrphanReport> {
+    const { graceMs, maxPerRun } = this.settings.orphans;
+    const dryRun = options.dryRun ?? this.settings.orphans.dryRun;
     const folders = await this.assetFolders();
     const statuses = await this.assets.findStatuses([
       ...new Set(folders.map((f) => f.assetId)),

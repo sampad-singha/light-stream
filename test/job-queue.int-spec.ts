@@ -13,6 +13,7 @@ import { IdGenerator } from '../src/common/id/id-generator.js';
 import { DomainError } from '../src/common/errors/domain-error.js';
 import { JobQueue } from '../src/common/jobs/job-queue.port.js';
 import { StoragePort } from '../src/common/storage/storage.port.js';
+import { NoopTracing } from '../src/common/telemetry/tracing.port.js';
 import { TransactionRunner } from '../src/common/transaction/transaction-runner.js';
 import type { Env } from '../src/config/env.schema.js';
 import { PrismaService } from '../src/lib/database/prisma.service.js';
@@ -303,6 +304,7 @@ describe('Job queue (worker, BullMQ, test handlers)', () => {
           redisUrl: 'redis://127.0.0.1:1',
           enqueueTimeoutMs: 500,
         }),
+        new NoopTracing(),
       );
       const started = Date.now();
 

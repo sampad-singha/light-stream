@@ -88,7 +88,9 @@ step not done.
   `WORKER_TEMP_DIR`.
   - Otherwise it goes back to the queue (no attempt used) and is retried every ~2 min.
   - After 6 h of that it fails with `INSUFFICIENT_WORKER_DISK`, and the worker logs
-    `ALERT insufficient worker disk` at error. **Alert on that line** until Task 15 adds metrics.
+    `ALERT insufficient worker disk` at error; the alert rule StreamingWorkerDiskInsufficient
+    fires on its metric, and StreamingWorkerDiskLow / Critical on free disk
+    (docs/observability.md).
   - **Give video workers at least 60 GB of disk** for the 20 GB upload limit.
 - **`WORKER_TEMP_DIR` per worker:**
   - Each job downloads the original there, encodes, uploads, and deletes its workspace.

@@ -11,6 +11,7 @@ import { ProcessingJobRepository } from '../ports/processing-job.repository.js';
 import { ProcessingTaskRepository } from '../ports/processing-task.repository.js';
 import { EnqueueProcessing } from '../processing/enqueue-processing.js';
 import { STEPS } from '../processing/pipeline-step.js';
+import { ProcessingMetrics } from '../processing/processing-metrics.js';
 import { PIPELINE_QUEUES } from '../processing/processing-queues.js';
 import { finalizeJobId } from '../processing/video/video-jobs.js';
 import { AssetMaintenanceSettings } from './maintenance-settings.js';
@@ -57,6 +58,7 @@ export class RecoverLostWork {
     private readonly transaction: TransactionRunner,
     private readonly ids: IdGenerator,
     private readonly clock: Clock,
+    private readonly metrics: ProcessingMetrics,
   ) {}
 
   async execute(): Promise<RecoveryReport> {
@@ -113,6 +115,7 @@ export class RecoverLostWork {
     if (!(await this.isLost(lost, now))) return;
 
     const outcome = await this.replace(assetId, lost.id);
+    if (outcome !== 'changed') this.metrics.jobLost(lost.pipeline, outcome);
     if (outcome === 'recovered') {
       await this.enqueue.execute(assetId);
       report.recovered.push(lost.id);
@@ -121,7 +124,7 @@ export class RecoverLostWork {
       );
     } else if (outcome === 'failed') {
       report.failed.push(assetId);
-      // TODO(Task 15): a metric and an alert rule; until then this log line is the alert.
+      // Metric: streaming_processing_lost_total; rule StreamingProcessingLost (ADR 026).
       this.logger.error(
         `ALERT asset ${assetId}: processing was lost ${lost.recoveryCount + 1} times; it failed with ${PROCESSING_LOST}`,
       );

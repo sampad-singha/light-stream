@@ -14,6 +14,7 @@ import { AppConfigModule } from '../src/config/config.module.js';
 import { PrismaModule } from '../src/lib/database/prisma.module.js';
 import { PrismaService } from '../src/lib/database/prisma.service.js';
 import { WebhookEndpointSettings } from '../src/lib/webhooks/http-webhook-publisher.js';
+import { TelemetryModule } from '../src/lib/telemetry/telemetry.module.js';
 import { WebhooksModule } from '../src/lib/webhooks/webhooks.module.js';
 import { AssetRepository } from '../src/module/asset/application/ports/asset.repository.js';
 import { AssetModule } from '../src/module/asset/asset.module.js';
@@ -80,6 +81,7 @@ describe('Webhooks to Main (outbox dispatcher, fake Main)', () => {
         AppConfigModule,
         CoreModule,
         PrismaModule,
+        TelemetryModule.forRoot('worker'),
         WebhooksModule,
         AssetModule,
         OutboxJobsModule,

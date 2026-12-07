@@ -24,6 +24,7 @@ X-Streaming-Key-Id: wh-2026-12
 X-Streaming-Event-Id: evt_01JDQ8Z5K3M4N5P6Q7R8S9T0VW
 X-Streaming-Event-Type: asset.processing.completed
 X-Correlation-Id: 0f7a2c1e-4b7d-4f61-9d0c-5e2b8a7c3d11
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 
 {"eventId":"evt_01JDQ8Z5K3M4N5P6Q7R8S9T0VW","eventType":"asset.processing.completed",…}
 ```
@@ -35,7 +36,8 @@ X-Correlation-Id: 0f7a2c1e-4b7d-4f61-9d0c-5e2b8a7c3d11
 | `X-Streaming-Key-Id` | which secret signed it |
 | `X-Streaming-Event-Id` | same as `eventId` in the body; the same on every attempt and replay |
 | `X-Streaming-Event-Type` | same as `eventType` in the body |
-| `X-Correlation-Id` | the id of your request that caused the change (e.g. the upload's complete call), or the event id when a worker step caused it |
+| `X-Correlation-Id` | the id of your request that caused the change (e.g. the upload's complete call; the processing events that follow it carry it too), or the event id when nothing from Main started it |
+| `traceparent`, `tracestate` | W3C trace context (ADR 026): the trace of the change, so **continue it** when handling the event. Its trace id is the one Main sent with the request that started the work; absent for events written before Task 15 |
 
 The request times out after 10 s. Redirects are not followed: give Streaming the final URL.
 

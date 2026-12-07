@@ -83,7 +83,8 @@ redis-cli LLEN streaming:document:wait              # waiting jobs
 ```
 
 The database has the full history: `processing_jobs` (status, attempts, errorCode, timestamps)
-and the asset's outbox events. Queue metrics and alerts come in Task 15.
+and the asset's outbox events: `GET /internal/v1/admin/assets/{id}/history` shows them, and
+`GET /internal/v1/admin/queues` the queues. Queue metrics and alerts: docs/observability.md.
 
 ## The maintenance queue
 

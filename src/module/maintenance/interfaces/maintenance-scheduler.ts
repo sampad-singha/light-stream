@@ -5,13 +5,21 @@ import {
   Logger,
   type OnApplicationBootstrap,
   type OnModuleDestroy,
+  type OnModuleInit,
 } from '@nestjs/common';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import { LockPort } from '../../../common/locks/lock.port.js';
+import { METRICS } from '../../../common/telemetry/metric-catalog.js';
+import {
+  MetricsPort,
+  type Counter,
+} from '../../../common/telemetry/metrics.port.js';
+import { Tracing } from '../../../common/telemetry/tracing.port.js';
 import {
   MaintenanceSchedulerSettings,
   MaintenanceTasks,
   type MaintenanceTask,
+  type RunOptions,
 } from '../application/maintenance-task.js';
 
 export type RunOutcome =
@@ -34,10 +42,16 @@ const MIN_GAP_SHARE = 0.8;
  * releases it with a summary. A lease is taken only if the job last started at least 80 % of
  * an interval ago, so N instances' timers still run it about once per interval. A crashed
  * runner's lease expires and another instance takes over at its next tick.
+ *
+ * An admin "run now" (ADR 026 §6) takes the same lease, without the 80 % gap: a job already
+ * running anywhere is not run twice.
+ *
+ * Metrics (ADR 026): runs by outcome, and per job its interval and when it last succeeded
+ * (from the lease table for cluster jobs, so every instance reports the same).
  */
 @Injectable()
 export class MaintenanceScheduler
-  implements OnApplicationBootstrap, OnModuleDestroy
+  implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy
 {
   private readonly logger = new Logger(MaintenanceScheduler.name);
   /** This instance's lease owner id. */
@@ -46,13 +60,51 @@ export class MaintenanceScheduler
   private running = false;
   private readonly inFlight = new Set<Promise<unknown>>();
   private abort = new AbortController();
+  private readonly runs: Counter;
+  /** Local jobs' last success on this instance (they have no lease row). */
+  private readonly localSuccess = new Map<string, number>();
+  private readonly createdAt = Date.now();
 
   constructor(
     private readonly tasks: MaintenanceTasks,
     private readonly lock: LockPort,
     private readonly settings: MaintenanceSchedulerSettings,
     private readonly registry: SchedulerRegistry,
-  ) {}
+    private readonly metrics: MetricsPort,
+    private readonly tracing: Tracing,
+  ) {
+    this.runs = metrics.counter(METRICS.maintenanceRuns);
+  }
+
+  onModuleInit(): void {
+    for (const task of this.tasks.list) {
+      // Every job's series exist from startup, so the first failure is an increase.
+      for (const outcome of ['succeeded', 'failed']) {
+        this.runs.add(0, { job: task.name, outcome });
+      }
+    }
+    this.metrics.gauge(METRICS.maintenanceInterval, (gauge) => {
+      for (const task of this.tasks.list) {
+        gauge.observe(task.intervalMs / 1000, { job: task.name });
+      }
+    });
+    this.metrics.gauge(METRICS.maintenanceLastSuccess, async (gauge) => {
+      const leases = new Map(
+        (await this.lock.inspect()).map((lease) => [lease.name, lease]),
+      );
+      for (const task of this.tasks.list) {
+        const at =
+          task.scope === 'local'
+            ? this.localSuccess.get(task.name)
+            : leases.get(task.name)?.lastSucceededAt?.getTime();
+        // Never succeeded: counted from this instance's start, so "not finished within 3
+        // intervals" still fires for a job that never runs.
+        gauge.observe(Math.floor((at ?? this.createdAt) / 1000), {
+          job: task.name,
+        });
+      }
+    });
+  }
 
   onApplicationBootstrap(): void {
     if (!this.settings.enabled) {
@@ -87,9 +139,25 @@ export class MaintenanceScheduler
 
   /** One run of the named job, as its timer would (lease included). Tests call it directly. */
   runOnce(name: string): Promise<RunOutcome> {
+    return this.track(
+      this.run(this.task(name), { minGapShare: MIN_GAP_SHARE }),
+    );
+  }
+
+  /**
+   * An admin "run now" (ADR 026 §6): the same lease, but no minimum gap since the last run.
+   * Skipped when the job is running on any instance.
+   */
+  runRequested(name: string, options: RunOptions): Promise<RunOutcome> {
+    return this.track(
+      this.run(this.task(name), { minGapShare: 0, ...options }),
+    );
+  }
+
+  private task(name: string): MaintenanceTask {
     const task = this.tasks.list.find((t) => t.name === name);
     if (!task) throw new Error(`No maintenance job named ${name}`);
-    return this.track(this.run(task));
+    return task;
   }
 
   private schedule(task: MaintenanceTask): void {
@@ -99,9 +167,11 @@ export class MaintenanceScheduler
     );
     const timer = setTimeout(() => {
       this.clearTimer(task);
-      void this.track(this.run(task)).finally(() => {
-        if (this.running) this.schedule(task);
-      });
+      void this.track(this.run(task, { minGapShare: MIN_GAP_SHARE })).finally(
+        () => {
+          if (this.running) this.schedule(task);
+        },
+      );
     }, delay);
     timer.unref();
     this.registry.addTimeout(this.timerName(task), timer);
@@ -114,15 +184,42 @@ export class MaintenanceScheduler
     }
   }
 
-  private async run(task: MaintenanceTask): Promise<RunOutcome> {
-    if (task.scope === 'local') return this.execute(task, this.abort.signal);
+  private run(
+    task: MaintenanceTask,
+    options: RunOptions & { minGapShare: number },
+  ): Promise<RunOutcome> {
+    // Each run is its own trace: its logs carry a trace id, and so does anything it enqueues.
+    return this.tracing.inSpan(
+      `maintenance ${task.name}`,
+      {
+        parent: null,
+        attributes: {
+          'maintenance.job': task.name,
+          'maintenance.dry_run': options.dryRun,
+        },
+      },
+      async (span) => {
+        const outcome = await this.leased(task, options);
+        span.setAttribute('maintenance.outcome', outcome.kind);
+        return outcome;
+      },
+    );
+  }
+
+  private async leased(
+    task: MaintenanceTask,
+    options: RunOptions & { minGapShare: number },
+  ): Promise<RunOutcome> {
+    if (task.scope === 'local') {
+      return this.execute(task, this.abort.signal, options);
+    }
 
     const { leaseMs } = this.settings;
     const acquired = await this.lock.acquire({
       name: task.name,
       owner: this.owner,
       leaseMs,
-      minGapMs: Math.round(task.intervalMs * MIN_GAP_SHARE),
+      minGapMs: Math.round(task.intervalMs * options.minGapShare),
     });
     if (!acquired) return { kind: 'skipped' };
 
@@ -147,7 +244,7 @@ export class MaintenanceScheduler
 
     let outcome: RunOutcome = { kind: 'failed', error: 'not run' };
     try {
-      outcome = await this.execute(task, signal);
+      outcome = await this.execute(task, signal, options);
       return outcome;
     } finally {
       clearInterval(renewer);
@@ -159,6 +256,7 @@ export class MaintenanceScheduler
             outcome.kind === 'ran'
               ? outcome.summary
               : `failed: ${outcome.kind === 'failed' ? outcome.error : ''}`,
+          succeeded: outcome.kind === 'ran',
         })
         .catch((error: unknown) =>
           this.logger.warn(
@@ -171,14 +269,23 @@ export class MaintenanceScheduler
   private async execute(
     task: MaintenanceTask,
     signal: AbortSignal,
+    options: RunOptions,
   ): Promise<RunOutcome> {
     const started = Date.now();
+    const runOptions: RunOptions =
+      task.dryRunSupported && options.dryRun !== undefined
+        ? { dryRun: options.dryRun }
+        : {};
     try {
-      const summary = await task.run(signal);
+      const summary = await task.run(signal, runOptions);
+      this.runs.add(1, { job: task.name, outcome: 'succeeded' });
+      if (task.scope === 'local') this.localSuccess.set(task.name, Date.now());
       this.logger.log(`${task.name}: ${summary} (${Date.now() - started} ms)`);
       return { kind: 'ran', summary };
     } catch (error) {
-      // TODO(Task 15): a metric and an alert rule; until then this log line is the alert.
+      // Metric: streaming_maintenance_runs_total{outcome="failed"}; rule
+      // StreamingMaintenanceJobFailing (ADR 026). The log line stays.
+      this.runs.add(1, { job: task.name, outcome: 'failed' });
       this.logger.error(
         `ALERT maintenance job ${task.name} failed: ${describe(error)}; it runs again at its next interval`,
       );

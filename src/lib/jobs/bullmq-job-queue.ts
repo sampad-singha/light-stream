@@ -5,7 +5,10 @@ import {
   type JobFlow,
   type JobQueueName,
   type JobToEnqueue,
+  type QueueStats,
 } from '../../common/jobs/job-queue.port.js';
+import { RequestContext } from '../../common/request-context/request-context.js';
+import { Tracing } from '../../common/telemetry/tracing.port.js';
 import { JobQueueSettings } from './job-queue-settings.js';
 
 /** Name of the retry delay strategy every job uses; the workers implement it. */
@@ -13,6 +16,10 @@ export const RETRY_BACKOFF = 'jittered-exponential';
 
 /** Key of a job's own timeout in its BullMQ data; never part of the payload consumers see. */
 export const TIMEOUT_KEY = '_timeoutMs';
+/** The enqueuer's trace context (W3C carrier), so the job continues its trace (ADR 026 §2). */
+export const TRACE_KEY = '_trace';
+/** The correlation id of the request that enqueued the job, for the job's logs. */
+export const CORRELATION_KEY = '_correlationId';
 
 /** BullMQ states in which a job will still run. */
 const LIVE_STATES = new Set([
@@ -29,16 +36,21 @@ export class BullMqJobQueue extends JobQueue implements OnModuleDestroy {
   private readonly queues = new Map<JobQueueName, Queue>();
   private flows: FlowProducer | undefined;
 
-  constructor(private readonly settings: JobQueueSettings) {
+  constructor(
+    private readonly settings: JobQueueSettings,
+    private readonly tracing: Tracing,
+  ) {
     super();
   }
 
   async enqueue(job: JobToEnqueue): Promise<void> {
-    // BullMQ ignores an add whose jobId it still holds, in any state: a duplicate is a no-op.
-    // Attempts and backoff are fixed per job when it is added.
-    await this.withinTimeout(
-      job.id,
-      this.queue(job.queue).add(job.type, data(job), this.options(job)),
+    // BullMQ ignores an add whose jobId it still holds, in any state: a duplicate is a no-op
+    // (the job keeps the trace of its first add). Attempts and backoff are fixed per job.
+    await this.producerSpan(job, () =>
+      this.withinTimeout(
+        job.id,
+        this.queue(job.queue).add(job.type, this.data(job), this.options(job)),
+      ),
     );
   }
 
@@ -49,18 +61,20 @@ export class BullMqJobQueue extends JobQueue implements OnModuleDestroy {
     const node = (job: JobToEnqueue): FlowJob => ({
       name: job.type,
       queueName: job.queue,
-      data: data(job),
+      data: this.data(job),
       opts: this.options(job),
     });
-    await this.withinTimeout(
-      flow.parent.id,
-      this.flowProducer().add({
-        ...node(flow.parent),
-        children: flow.children.map((child) => ({
-          ...node(child),
-          opts: { ...this.options(child), failParentOnFailure: true },
-        })),
-      }),
+    await this.producerSpan(flow.parent, () =>
+      this.withinTimeout(
+        flow.parent.id,
+        this.flowProducer().add({
+          ...node(flow.parent),
+          children: flow.children.map((child) => ({
+            ...node(child),
+            opts: { ...this.options(child), failParentOnFailure: true },
+          })),
+        }),
+      ),
     );
   }
 
@@ -85,6 +99,65 @@ export class BullMqJobQueue extends JobQueue implements OnModuleDestroy {
       await existing.remove();
     }
     await this.enqueue(job);
+  }
+
+  async stats(name: JobQueueName): Promise<QueueStats> {
+    const queue = this.queue(name);
+    let stats: QueueStats | undefined;
+    await this.withinTimeout(
+      `stats:${name}`,
+      (async () => {
+        const counts = await queue.getJobCounts(
+          'waiting',
+          'prioritized',
+          'active',
+          'delayed',
+          'failed',
+        );
+        // Oldest first: a list's tail is the next job a worker takes.
+        const [oldest] = await queue.getJobs(['waiting'], 0, 0, true);
+        const since = oldest
+          ? Math.max(oldest.timestamp, oldest.processedOn ?? 0)
+          : undefined;
+        stats = {
+          queue: name,
+          waiting: (counts.waiting ?? 0) + (counts.prioritized ?? 0),
+          active: counts.active ?? 0,
+          delayed: counts.delayed ?? 0,
+          failed: counts.failed ?? 0,
+          oldestWaitingSince: since === undefined ? null : new Date(since),
+        };
+      })(),
+    );
+    return stats!;
+  }
+
+  /** A producer span around the add: the job's data carries it as the consumer's parent. */
+  private producerSpan(job: JobToEnqueue, add: () => Promise<void>) {
+    return this.tracing.inSpan(
+      `enqueue ${job.queue}`,
+      {
+        kind: 'producer',
+        attributes: {
+          'messaging.system': 'bullmq',
+          'messaging.destination.name': job.queue,
+          'messaging.message.id': job.id,
+          'job.type': job.type,
+        },
+      },
+      add,
+    );
+  }
+
+  /** The payload, plus the job's own timeout, trace context and correlation id. */
+  private data(job: JobToEnqueue): Record<string, unknown> {
+    const data: Record<string, unknown> = { ...job.payload };
+    if (job.timeoutMs !== undefined) data[TIMEOUT_KEY] = job.timeoutMs;
+    const trace = this.tracing.currentCarrier();
+    if (trace.traceparent) data[TRACE_KEY] = trace;
+    const correlationId = RequestContext.correlationId();
+    if (correlationId) data[CORRELATION_KEY] = correlationId;
+    return data;
   }
 
   /** Attempts and backoff are fixed per job when it is added. */
@@ -164,11 +237,4 @@ export class BullMqJobQueue extends JobQueue implements OnModuleDestroy {
     }
     return queue;
   }
-}
-
-/** The payload, plus the job's own timeout when it has one. */
-function data(job: JobToEnqueue): Record<string, unknown> {
-  return job.timeoutMs === undefined
-    ? { ...job.payload }
-    : { ...job.payload, [TIMEOUT_KEY]: job.timeoutMs };
 }

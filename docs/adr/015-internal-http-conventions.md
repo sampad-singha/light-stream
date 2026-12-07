@@ -27,8 +27,8 @@
     `X-Correlation-Id` when it matches `[A-Za-z0-9._:-]{1,128}`, and otherwise generates
     `req_<ULID>`. An unchecked value could inject lines into logs or headers.
   - It is echoed as a response header and kept in an AsyncLocalStorage request context.
-  - `ContextAwareLogger` stamps it on every JSON log line. Task 15 adds `assetId` and `jobId`;
-    jobs and webhooks will carry it once they exist.
+  - `ContextAwareLogger` stamps it on every JSON log line. Jobs and webhooks carry it, and
+    log lines also get `assetId`, `jobId` and the trace (ADR 026).
 - **Validation:** Zod schemas on `@Body`, `@Param` and `@Query` through a global
   `StandardSchemaValidationPipe`. Failures are `400 VALIDATION_FAILED` with
   `details.issues[{ path, message }]`. The same schemas generate the OpenAPI document.

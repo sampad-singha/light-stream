@@ -7,8 +7,12 @@ import { DatabaseHealthIndicator } from './indicators/database.indicator.js';
 import { RedisHealthIndicator } from './indicators/redis.indicator.js';
 import { StorageHealthIndicator } from './indicators/storage.indicator.js';
 import { TranscoderHealthIndicator } from './indicators/transcoder.indicator.js';
+import { Readiness } from './readiness.js';
 
-/** `/health/live` and `/health/ready`, served by both the api and the worker process. */
+/**
+ * `/health/live` and `/health/ready`, served by both the api and the worker process, and the
+ * `streaming_ready` gauge. `/metrics` comes from `WorkerMetricsModule` / `ApiMetricsModule`.
+ */
 @Module({
   imports: [
     TerminusModule.forRootAsync({
@@ -27,6 +31,7 @@ import { TranscoderHealthIndicator } from './indicators/transcoder.indicator.js'
     RedisHealthIndicator,
     StorageHealthIndicator,
     TranscoderHealthIndicator,
+    Readiness,
   ],
 })
 export class HealthModule {}

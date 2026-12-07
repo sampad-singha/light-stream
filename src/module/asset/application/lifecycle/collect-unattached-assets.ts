@@ -41,8 +41,10 @@ export class CollectUnattachedAssets {
     private readonly clock: Clock,
   ) {}
 
-  async execute(): Promise<CollectionReport> {
-    const { minAgeMs, dryRun, maxPerRun } = this.settings.gc;
+  /** `dryRun` overrides ASSET_GC_DRY_RUN for this run (an admin run-now, ADR 026). */
+  async execute(options: { dryRun?: boolean } = {}): Promise<CollectionReport> {
+    const { minAgeMs, maxPerRun } = this.settings.gc;
+    const dryRun = options.dryRun ?? this.settings.gc.dryRun;
     const now = this.clock.now();
     const settledBefore = new Date(now.getTime() - minAgeMs);
     const candidates = await this.assets.findCollectableIds({

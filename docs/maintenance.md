@@ -23,7 +23,8 @@ worker's timers (it still runs deletion jobs from the queue).
 ## What ran, and when
 
 ```sql
-SELECT name, owner, leased_until, last_started_at, last_finished_at, last_result
+SELECT name, owner, leased_until, last_started_at, last_finished_at, last_succeeded_at,
+       last_result
 FROM maintenance_leases ORDER BY name;
 ```
 
@@ -33,7 +34,13 @@ FROM maintenance_leases ORDER BY name;
 - Each run also logs one line: `[MaintenanceScheduler] recover-lost-work: … (120 ms)`.
 - The temp-disk sweep has no row (it runs on every worker); look for its log line.
 
-## Alerts (log lines until Task 15)
+## Alerts
+
+Each line below also has a metric and an alert rule (docs/observability.md, ADR 026), and
+a job that hasn't succeeded within 3 of its intervals raises StreamingMaintenanceJobOverdue.
+`GET /internal/v1/admin/maintenance` shows the table below without SQL, and
+`POST /internal/v1/admin/maintenance/{job}/run` runs a job now, through its lease.
+
 
 | Line starts with | Means | Do |
 |---|---|---|

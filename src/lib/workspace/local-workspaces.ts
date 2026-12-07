@@ -52,9 +52,16 @@ export class LocalWorkspaces
   }
 
   async freeBytes(): Promise<number> {
+    return (await this.usage()).freeBytes;
+  }
+
+  async usage(): Promise<{ freeBytes: number; totalBytes: number }> {
     await mkdir(this.root, { recursive: true });
     const stats = await statfs(this.root);
-    return Number(stats.bavail) * Number(stats.bsize);
+    return {
+      freeBytes: Number(stats.bavail) * Number(stats.bsize),
+      totalBytes: Number(stats.blocks) * Number(stats.bsize),
+    };
   }
 
   async open(label: string): Promise<Workspace> {

@@ -16,6 +16,9 @@ export interface OutboxEvent {
   readonly payload: Readonly<Record<string, unknown>>;
   readonly occurredAt: Date;
   readonly correlationId: string | null;
+  /** The W3C trace context of the change that wrote it, sent with the webhook (ADR 026). */
+  readonly traceparent: string | null;
+  readonly tracestate: string | null;
   /** Attempts in the current delivery window. */
   readonly attempts: number;
   /** Start of the current delivery window: creation, or the last replay. */

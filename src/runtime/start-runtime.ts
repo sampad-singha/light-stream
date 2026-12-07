@@ -8,7 +8,9 @@ import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { ContextAwareLogger } from '../common/logging/context-aware-logger.js';
-import type { Env } from '../config/env.schema.js';
+import { secretValuesFromEnv } from '../common/logging/redact.js';
+import { envShape, type Env } from '../config/env.schema.js';
+import { serviceIdentity } from '../lib/telemetry/telemetry-settings.js';
 
 export type RuntimeName = 'api' | 'worker';
 
@@ -23,10 +25,25 @@ export function createLogger(
   config: ConfigService<Env, true>,
   name: RuntimeName,
 ): ContextAwareLogger {
+  const get = <K extends keyof Env>(key: K): Env[K] =>
+    config.get(key, { infer: true });
+  // Every configured value, for masking the secret ones wherever they appear in a log line.
+  const values = Object.fromEntries(
+    Object.keys(envShape.shape).map((key) => [key, get(key as keyof Env)]),
+  );
   return new ContextAwareLogger({
-    json: config.get('LOG_FORMAT', { infer: true }) === 'json',
-    logLevels: LEVELS[config.get('LOG_LEVEL', { infer: true })],
+    json: get('LOG_FORMAT') === 'json',
+    logLevels: LEVELS[get('LOG_LEVEL')],
     prefix: name,
+    service: serviceIdentity(
+      {
+        SERVICE_VERSION: get('SERVICE_VERSION'),
+        DEPLOYMENT_ENVIRONMENT: get('DEPLOYMENT_ENVIRONMENT'),
+        NODE_ENV: get('NODE_ENV'),
+      },
+      name,
+    ),
+    secretValues: secretValuesFromEnv(values),
   });
 }
 

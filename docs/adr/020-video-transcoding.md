@@ -94,8 +94,8 @@ step plans the work and hands it to child jobs on the `video` queue:
   - **Tracking:** the task records when it first waited.
 - **After 6 h of waiting in total** (`VIDEO_DISK_MAX_WAIT`), the job fails for good with
   `INSUFFICIENT_WORKER_DISK`.
-  - An `ALERT insufficient worker disk` line is logged at error. The metric and alert rule
-    come in Task 15.
+  - An `ALERT insufficient worker disk` line is logged at error, with its metric and alert
+    rule (`streaming_worker_disk_insufficient_total`, ADR 026).
 - **Sizing:** video workers need **at least 60 GB** of disk for the 20 GB upload limit
   (20 × 2 + 5, plus the system and margin).
 - **Concurrency 1 per video worker** keeps the check honest: one encode's disk at a time.

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { LockPort } from '../../common/locks/lock.port.js';
+import { LockPort, type LeaseState } from '../../common/locks/lock.port.js';
 import { PrismaService } from '../database/prisma.service.js';
 
 const MAX_RESULT_LENGTH = 2000;
@@ -52,11 +52,41 @@ export class PrismaLeaseLock extends LockPort {
     name: string;
     owner: string;
     result: string;
+    succeeded: boolean;
   }): Promise<void> {
     await this.prisma.$executeRaw`
       UPDATE maintenance_leases
       SET leased_until = NULL, last_finished_at = now(),
+          last_succeeded_at = CASE WHEN ${input.succeeded} THEN now() ELSE last_succeeded_at END,
           last_result = ${input.result.slice(0, MAX_RESULT_LENGTH)}
       WHERE name = ${input.name} AND owner = ${input.owner}`;
+  }
+
+  async inspect(): Promise<LeaseState[]> {
+    const rows = await this.prisma.$queryRaw<
+      {
+        name: string;
+        owner: string | null;
+        held: boolean;
+        leased_until: Date | null;
+        last_started_at: Date | null;
+        last_finished_at: Date | null;
+        last_succeeded_at: Date | null;
+        last_result: string | null;
+      }[]
+    >`
+      SELECT name, owner, (leased_until IS NOT NULL AND leased_until > now()) AS held,
+        leased_until, last_started_at, last_finished_at, last_succeeded_at, last_result
+      FROM maintenance_leases ORDER BY name`;
+    return rows.map((row) => ({
+      name: row.name,
+      owner: row.owner,
+      held: row.held,
+      leasedUntil: row.leased_until,
+      lastStartedAt: row.last_started_at,
+      lastFinishedAt: row.last_finished_at,
+      lastSucceededAt: row.last_succeeded_at,
+      lastResult: row.last_result,
+    }));
   }
 }

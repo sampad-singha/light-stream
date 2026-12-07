@@ -1,15 +1,25 @@
+import type { MaintenanceJobInfo } from './maintenance-catalog.js';
+
+export interface RunOptions {
+  /** For jobs that support it: only report. Absent: the job's configured setting. */
+  readonly dryRun?: boolean;
+}
+
 /**
  * One scheduled maintenance job (ADR 025). The scheduler runs it every `intervalMs` (with
  * jitter); a `cluster` job runs on one instance at a time (a lease), a `local` one on every
  * instance (it works on that instance's own disk).
  */
-export interface MaintenanceTask {
+export interface MaintenanceTask extends Omit<
+  MaintenanceJobInfo,
+  'name' | 'dryRunSupported'
+> {
   /** Also the lease's name. */
   readonly name: string;
-  readonly intervalMs: number;
-  readonly scope: 'cluster' | 'local';
+  /** Whether a run can be asked to only report. */
+  readonly dryRunSupported?: boolean;
   /** Does the work; returns a short summary (logged, and kept with the lease). */
-  run(signal: AbortSignal): Promise<string>;
+  run(signal: AbortSignal, options: RunOptions): Promise<string>;
 }
 
 /** The scheduled jobs (composed in `MaintenanceModule`). */

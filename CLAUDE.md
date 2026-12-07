@@ -45,15 +45,18 @@ patterns and architecture decisions, not generic Node.js approaches.
 - The video test suite also plays HLS in a branded Chrome or Edge (hls.js + playwright-core;
   `PLAYBACK_BROWSER_CHANNEL` picks one; Playwright's own Chromium can't play H.264)
 - Pipelines are switched per type: `PIPELINE_{VIDEO,DOCUMENT,IMAGE,FILE}_ENABLED`. Video is off
-  by default and stays off in production until after Task 12 (ADR 021); tests that need it
-  override `PipelineSettings`, or pass `PIPELINE_VIDEO_ENABLED=true` to a spawned worker
+  by default and stays off in production until the pending real-Cloudflare checks pass
+  (ADR 021, ADR 027; PROJECT.md release checklist); tests that need it override
+  `PipelineSettings`, or pass `PIPELINE_VIDEO_ENABLED=true` to a spawned worker
 - Webhooks to Main go only through the outbox (written in the change's transaction) and the
   worker's dispatcher; `WEBHOOK_URL` unset = nothing sent. Tests run it only against their fake
   Main (`WEBHOOK_DISPATCHER_ENABLED=false` in the int env). Never put a signing secret in git
   (docs/webhooks.md, ADR 022)
 - The edge verifier is its own package, `edge/cloudflare-worker/` (Cloudflare Worker, Vitest 5 in
   workerd): `npm run test:edge` (after `npm ci --prefix edge/cloudflare-worker`). Deployed by hand
-  with `wrangler deploy --env …` (docs/delivery.md), never from CI
+  with `wrangler deploy --env …` (docs/delivery.md), never from CI. Its rules (tokens, paths,
+  request handling) live in `edge/shared`, also used by the Node edge stub (`edge/node-stub`,
+  `npm run edge:stub`): change them there, never in one edge only (ADR 027)
 - Delivery tokens follow ADR 023 §1; any change to the format or the edge paths regenerates
   `docs/delivery-token-vectors.json` (`npm run delivery:vectors`), which both test suites check.
   Edge paths map to keys from object-keys.ts only. Tests never write to a real KV deny list
@@ -64,10 +67,35 @@ patterns and architecture decisions, not generic Node.js approaches.
   (`ASSET_GC_DRY_RUN=true`)
 - Scheduled maintenance (ADR 025) runs from each worker's `MaintenanceScheduler` under a
   PostgreSQL lease (`LockPort`), never as BullMQ repeatable jobs; add a job to the list in
-  src/module/maintenance/maintenance.module.ts, safe to run at any time. Tests run jobs with
-  `runOnce` (`MAINTENANCE_ENABLED=false` in the int env); `flushTestRedis` refuses the dev database
+  src/module/maintenance/maintenance-catalog.ts and maintenance.module.ts, safe to run at any
+  time. Tests run jobs with `runOnce` (`MAINTENANCE_ENABLED=false` in the int env);
+  `flushTestRedis` refuses the dev database
+- Observability (ADR 026, docs/observability.md): metrics only through `MetricsPort`, each
+  defined once in src/common/telemetry/metric-catalog.ts (bounded labels; never an id or a
+  URL); alert rules (ops/alerts) and the dashboard (ops/dashboards) use those names, a test
+  checks it. Spans through `Tracing`; the trace rides in job data and outbox rows. `/metrics`
+  is on the health ports only (`API_HEALTH_PORT`, `WORKER_HEALTH_PORT`), never on `API_PORT`.
+  A new `ALERT` log line needs its metric and rule. Logs are redacted (redact.ts): never log
+  a secret anyway. `npm run observability:up` — local collector, Jaeger, Prometheus, Grafana
 - `npm run test:storage` — the StoragePort contract suite alone (no DB/Redis); point it at
-  R2/S3 with env vars only (docs/storage-providers.md)
+  R2 with env vars only (docs/storage-providers.md). R2 is the only production provider;
+  MinIO is the stand-in for local, CI and E2E
+- `npm run test:e2e:smoke` (every PR) / `npm run test:e2e` (nightly: every flow and failure
+  scenario) — the built images on their own Compose stack (`docker-compose.e2e.yml`, project
+  `light-stream-e2e`, own database, Redis and buckets; never the dev stack). Needs Docker and
+  FFmpeg; `E2E_BUILD=false` reuses the images, `E2E_KEEP_STACK=true` keeps the stack
+  (docs/e2e.md). Short windows only in that stack, never in production defaults
+- `npm run test:e2e:r2`, `npm run test:edge-live` — the real R2 / Cloudflare release checks:
+  opt-in, skipped without their E2E_* credentials, staging resources only, never in the
+  default suites (docs/manual-checks.md, `release-gate.yml`)
+- `npm run load -- <scenario>` — load tests on a local load stack, never production; the
+  results go to docs/capacity.md (docs/load-testing.md)
+- Security on every PR (docs/security.md): `npm audit --audit-level=high`, gitleaks (allowlist
+  in `.gitleaks.toml` names test-only values; never allowlist a real secret), Trivy on the
+  images, `test/security.int-spec.ts` (every route but health needs a token and is in the
+  OpenAPI document) and `test/e2e/security.e2e-spec.ts` (no key, URL or secret in any response).
+  The images run as uid 1000 with a read-only root filesystem: write only to
+  `WORKER_TEMP_DIR` (/work) or the OS temp dir (/tmp)
 - `npm run test:r2-events` — opt-in live test against real R2 + Cloudflare Queue; skipped
   unless the E2E_* variables are set (docs/object-events.md)
 - `npm run db:migrate` — apply migrations (never run on boot). Write migrations that work on

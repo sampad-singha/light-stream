@@ -3,6 +3,11 @@
 The service talks to object storage only through `StoragePort`. One S3-compatible adapter
 serves every provider below. Switching providers changes **environment variables only**.
 
+**Cloudflare R2 is the only production provider** (ADR 027 §4). MinIO is the S3-compatible
+stand-in for local development, CI and the E2E suite. The S3 column shows that the adapter
+stays provider-neutral; no check runs against AWS. The R2 release check (this contract suite
+and one E2E flow on a real bucket) is described in [manual-checks.md](manual-checks.md) §3.
+
 | Variable | MinIO (local) | Cloudflare R2 | AWS S3 |
 |---|---|---|---|
 | `STORAGE_ENDPOINT` | `http://localhost:9000` | `https://<account-id>.r2.cloudflarestorage.com` | unset |
