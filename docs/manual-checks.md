@@ -5,6 +5,9 @@ zone. Each is ready to run, and skipped unless its credentials are set: nothing 
 default, in CI or locally. They are the gate for turning the video pipeline on in production
 (ADR 021, ADR 027 §7; the release checklist in PROJECT.md).
 
+Set up staging first: [cloudflare-staging-setup.md](cloudflare-staging-setup.md), then
+`npm run check:staging` must pass.
+
 Run them by hand (below), or all at once with the **Release gate** workflow
 (`.github/workflows/release-gate.yml`, Actions → Release gate → Run workflow), which reads the
 values from a GitHub environment named `release-gate`:
@@ -54,7 +57,9 @@ The deployed Worker on its zone, reading the staging R2 outputs bucket.
    is 403 `blocked` within about a minute (when the KV variables are set).
 4. Then by hand, once: play a staging video in the LMS player, pause past the token's expiry
    (or use a short `DELIVERY_PLAY_TTL_*` on staging) and check that playback continues after
-   the renewal through Main.
+   the renewal through Main. Until Main and the LMS exist, the test console (`npm run console`,
+   [console.md](console.md)) plays both parts: its player renews the token on a 403 and resumes
+   at the same position.
 
 ## 3. R2: the storage contract and one E2E flow
 

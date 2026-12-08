@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Streaming test console</title>
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --b: #d0d4da; --muted: #5f6b7a; --ok: #1a7f37; --bad: #c62828; --warn: #9a6700; --bg2: #f6f8fa; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; color: #1f2328; }
+  header { padding: 10px 16px; border-bottom: 1px solid var(--b); background: var(--bg2); display: flex; gap: 18px; flex-wrap: wrap; align-items: baseline; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  main { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(420px, 1.4fr); gap: 16px; padding: 16px; }
+  section { border: 1px solid var(--b); border-radius: 8px; padding: 12px; margin-bottom: 16px; }
+  h2 { font-size: 14px; margin: 0 0 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #eaeef2; vertical-align: top; }
+  tr.row { cursor: pointer; } tr.row:hover, tr.sel { background: #eef4ff; }
+  code, .mono { font: 12px ui-monospace, monospace; }
+  .muted { color: var(--muted); } .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .bar { height: 8px; background: #eaeef2; border-radius: 4px; overflow: hidden; min-width: 80px; }
+  .bar > div { height: 100%; background: #2f81f7; }
+  button { font: inherit; padding: 4px 10px; border: 1px solid var(--b); border-radius: 6px; background: #fff; cursor: pointer; }
+  button:hover { background: var(--bg2); } button:disabled { opacity: .45; cursor: default; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+  pre { background: var(--bg2); padding: 8px; border-radius: 6px; overflow: auto; max-height: 220px; font-size: 12px; margin: 6px 0; }
+  video, img.view { max-width: 100%; background: #000; border-radius: 6px; margin-top: 8px; }
+  #log { max-height: 160px; overflow: auto; }
+  .pill { padding: 0 6px; border-radius: 10px; font-size: 12px; background: #eaeef2; }
+  .pill.ready { background: #dafbe1; } .pill.failed, .pill.expired { background: #ffebe9; }
+  .pill.processing, .pill.queued, .pill.uploaded { background: #fff8c5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Streaming test console</h1>
+  <span>api: <b id="s-api">…</b></span>
+  <span>worker: <b id="s-worker">…</b></span>
+  <span>edge: <b id="s-edge">…</b></span>
+  <span>webhooks: <b id="s-hooks">…</b></span>
+  <span class="muted" id="s-env"></span>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>1. Upload</h2>
+      <div class="actions">
+        <select id="type">
+          <option value="auto">type: from the file</option>
+          <option value="video">video</option>
+          <option value="document">document</option>
+          <option value="image">image</option>
+          <option value="file">file</option>
+        </select>
+        <input type="file" id="file">
+        <button id="upload">Upload</button>
+      </div>
+      <div class="bar"><div id="up-bar" style="width:0"></div></div>
+      <div id="log" class="mono muted"></div>
+      <p class="muted">The file goes straight from this browser to storage through presigned URLs
+        (CORS for <code id="origin"></code>), then the console tells Streaming it is complete.</p>
+    </section>
+    <section>
+      <h2>2. Assets <span class="muted">(newest first, from Streaming)</span></h2>
+      <table><thead><tr><th>asset</th><th>type</th><th>status</th><th>error</th><th>created</th></tr></thead>
+        <tbody id="assets"><tr><td colspan="5" class="muted">…</td></tr></tbody></table>
+    </section>
+    <section>
+      <h2>Webhooks received <span class="muted">(Main's endpoint, verified here)</span></h2>
+      <table><thead><tr><th>time</th><th>event</th><th>asset</th><th>signature</th></tr></thead>
+        <tbody id="hooks"><tr><td colspan="4" class="muted">none yet</td></tr></tbody></table>
+    </section>
+  </div>
+  <div>
+    <section id="detail">
+      <h2>3. Asset</h2>
+      <p class="muted">Pick an asset on the left.</p>
+    </section>
+  </div>
+</main>
+<script src="/hls.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const time = (iso) => (iso ? new Date(iso).toLocaleTimeString() : '');
+let selected = null;
+let hls = null;
+let lastRenewal = 0;
+
+function log(message, cls = '') {
+  const line = document.createElement('div');
+  line.className = cls;
+  line.textContent = `${new Date().toLocaleTimeString()}  ${message}`;
+  $('#log').prepend(line);
+}
+
+async function api(method, path, body) {
+  const response = await fetch(path, {
+    method,
+    headers: body ? { 'content-type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(`${response.status} ${data?.errorCode ?? ''}: ${data?.message ?? ''}`);
+    error.data = data;
+    throw error;
+  }
+  return data;
+}
+
+// ── Status ────────────────────────────────────────────────────────────────
+async function refreshStatus() {
+  try {
+    const s = await api('GET', '/console/status');
+    const mark = (id, text, good) => { $(id).textContent = text; $(id).className = good ? 'ok' : 'bad'; };
+    mark('#s-api', s.api, s.api === 'ready');
+    mark('#s-worker', s.worker, s.worker === 'ready');
+    mark('#s-edge', s.edge, s.edge !== 'none');
+    mark('#s-hooks', s.webhooks + (s.verifying ? '' : ' (no secret: not verified)'), s.webhooks.startsWith('received'));
+    $('#s-env').textContent = s.envFile;
+  } catch (e) {
+    $('#s-api').textContent = 'console unreachable';
+  }
+}
+
+// ── Upload: create → PUT(s) to storage → complete ──────────────────────────
+function guessType(file) {
+  const t = file.type;
+  if (t.startsWith('video/')) return 'video';
+  if (t.startsWith('image/')) return 'image';
+  if (/pdf|msword|officedocument|text\/plain|presentation|spreadsheet/.test(t)) return 'document';
+  return 'file';
+}
+
+function put(url, blob, headers, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url);
+    for (const [k, v] of Object.entries(headers || {})) xhr.setRequestHeader(k, v);
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    xhr.onload = () => (xhr.status < 300 ? resolve() : reject(new Error(`storage answered ${xhr.status}: ${xhr.responseText.slice(0, 300)}`)));
+    xhr.onerror = () => reject(new Error(`the PUT to storage was blocked: network, or the bucket's CORS doesn't allow ${location.origin}`));
+    xhr.send(blob);
+  });
+}
+
+$('#origin').textContent = location.origin;
+$('#upload').onclick = async () => {
+  const file = $('#file').files[0];
+  if (!file) return log('Choose a file first', 'warn');
+  const assetType = $('#type').value === 'auto' ? guessType(file) : $('#type').value;
+  const contentType = file.type || 'application/octet-stream';
+  $('#upload').disabled = true;
+  $('#up-bar').style.width = '0';
+  try {
+    log(`Creating an upload: ${file.name}, ${assetType}, ${contentType}, ${(file.size / 1048576).toFixed(1)} MiB`);
+    const created = await api('POST', '/console/uploads', { assetType, fileName: file.name, contentType, sizeBytes: file.size });
+    log(`Asset ${created.assetId}, ${created.upload.mode} upload`);
+    const sent = new Map();
+    const progress = (key, loaded) => {
+      sent.set(key, loaded);
+      const total = [...sent.values()].reduce((a, b) => a + b, 0);
+      $('#up-bar').style.width = `${Math.min(100, (100 * total) / file.size).toFixed(1)}%`;
+    };
+    if (created.upload.mode === 'single') {
+      await put(created.upload.url, file, created.upload.headers, (l) => progress(0, l));
+    } else {
+      const { partSizeBytes, partCount } = created.upload;
+      for (let first = 1; first <= partCount; first += 20) {
+        const numbers = Array.from({ length: Math.min(20, partCount - first + 1) }, (_, i) => first + i);
+        const { parts } = await api('POST', `/console/uploads/${created.uploadId}/parts`, { partNumbers: numbers });
+        const queue = [...parts];
+        await Promise.all([0, 1, 2].map(async () => {
+          for (let part = queue.shift(); part; part = queue.shift()) {
+            const start = (part.partNumber - 1) * partSizeBytes;
+            await put(part.url, file.slice(start, start + partSizeBytes), {}, (l) => progress(part.partNumber, l));
+          }
+        }));
+        log(`Parts ${numbers[0]}–${numbers.at(-1)} of ${partCount} uploaded`);
+      }
+    }
+    const done = await api('POST', `/console/uploads/${created.uploadId}/complete`);
+    log(`Complete: ${done.status}. Streaming processes it now.`, 'ok');
+    select(created.assetId);
+    refreshAssets();
+  } catch (e) {
+    log(e.message, 'bad');
+  } finally {
+    $('#upload').disabled = false;
+  }
+};
+
+// ── Assets ────────────────────────────────────────────────────────────────
+async function refreshAssets() {
+  try {
+    const { items } = await api('GET', '/console/assets');
+    $('#assets').innerHTML = items.length
+      ? items.map((a) => `<tr class="row ${a.assetId === selected ? 'sel' : ''}" data-id="${esc(a.assetId)}">
+          <td class="mono">${esc(a.assetId.slice(-10))}</td><td>${esc(a.type)}</td>
+          <td><span class="pill ${esc(a.status)}">${esc(a.status)}</span></td>
+          <td class="bad">${esc(a.errorCode ?? '')}</td><td class="muted">${esc(time(a.createdAt))}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">no assets yet</td></tr>';
+    for (const row of document.querySelectorAll('#assets tr.row')) row.onclick = () => select(row.dataset.id);
+  } catch (e) {
+    $('#assets').innerHTML = `<tr><td colspan="5" class="bad">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function select(id) {
+  if (selected !== id && hls) { hls.destroy(); hls = null; }
+  selected = id;
+  $('#detail').innerHTML = `<h2>3. Asset <span class="mono">${esc(id)}</span></h2><div id="d-info" class="muted">loading…</div>
+    <div class="actions">
+      <button data-a="playback">Play</button><button data-a="view">View</button><button data-a="download">Download</button>
+      <button data-a="attach">Attach</button><button data-a="detach">Detach</button>
+      <button data-a="retry">Retry (admin)</button><button data-a="delete">Delete</button>
+    </div>
+    <div id="d-out"></div><div id="d-proc"></div><div id="d-events"></div>
+    <details><summary class="muted">raw</summary><pre id="d-raw"></pre></details>`;
+  for (const b of document.querySelectorAll('#detail button')) b.onclick = () => act(b.dataset.a);
+  refreshDetail();
+  refreshAssets();
+}
+
+async function refreshDetail() {
+  if (!selected) return;
+  const id = selected;
+  try {
+    const { asset, history } = await api('GET', `/console/assets/${id}`);
+    if (id !== selected) return;
+    const job = history?.jobs?.[0];
+    $('#d-info').innerHTML = `<span class="pill ${esc(asset.status)}">${esc(asset.status)}</span>
+      ${esc(asset.type)} · version ${esc(asset.version)} · ${esc(asset.detectedContentType ?? 'type not detected yet')}
+      ${asset.errorCode ? `· <b class="bad">${esc(asset.errorCode)}</b>` : ''}
+      · ${asset.attached ? 'attached' : 'not attached'} (${esc(asset.referenceCount)})`;
+    const steps = (job?.steps ?? []).map((s) => {
+      const ms = s.startedAt ? Date.parse(s.completedAt) - Date.parse(s.startedAt) : null;
+      return `<tr><td>${esc(s.step)}</td><td>done</td><td>${ms === null ? '' : (ms / 1000).toFixed(1) + ' s'}</td><td></td></tr>`;
+    });
+    const tasks = (job?.tasks ?? []).map((t) => `<tr><td>${esc(t.name)}</td>
+      <td>${esc(t.status)}${t.waitingForDiskSince ? ' <span class="warn">(waiting for disk)</span>' : ''}${t.errorCode ? ` <span class="bad">${esc(t.errorCode)}</span>` : ''}</td>
+      <td>attempt ${esc(t.attempts)}</td><td><div class="bar"><div style="width:${Number(t.progress) || 0}%"></div></div></td></tr>`);
+    $('#d-proc').innerHTML = job
+      ? `<h2>Processing: ${esc(job.pipeline)} job, ${esc(job.status)}, attempt ${esc(job.attempts)}, ${esc(job.progress)}%
+          ${job.errorCode ? `<span class="bad">${esc(job.errorCode)}</span>` : ''}</h2>
+         <table><thead><tr><th>step / rendition</th><th>state</th><th></th><th></th></tr></thead><tbody>${steps.join('')}${tasks.join('')}</tbody></table>`
+      : '<p class="muted">No processing job.</p>';
+    $('#d-events').innerHTML = history?.events?.length
+      ? `<h2>Events for Main</h2><table>${history.events.map((e) => `<tr><td>${esc(e.eventType)}</td>
+          <td class="${e.status === 'sent' ? 'ok' : e.status === 'dead' ? 'bad' : 'warn'}">${esc(e.status)}</td>
+          <td class="muted">attempts ${esc(e.attempts)}${e.lastStatusCode ? `, last answer ${esc(e.lastStatusCode)}` : ''}</td></tr>`).join('')}</table>`
+      : '';
+    $('#d-raw').textContent = JSON.stringify({ asset, history }, null, 2);
+  } catch (e) {
+    $('#d-info').innerHTML = `<span class="bad">${esc(e.message)}</span>`;
+  }
+}
+
+// ── Actions: delivery through the edge, references, admin ─────────────────
+async function act(action) {
+  const id = selected;
+  const out = $('#d-out');
+  try {
+    if (action === 'playback') return await play(id);
+    if (action === 'view') {
+      const s = await api('POST', `/console/assets/${id}/view`);
+      out.innerHTML = `<p class="muted">View URL (edge), expires ${esc(time(s.expiresAt))}</p><img class="view" src="${esc(s.url)}" alt="">
+        ${s.variants?.length ? `<p>${s.variants.map((v) => `<a href="${esc(v.url)}" target="_blank">${esc(v.name)} ${esc(v.width)}px</a>`).join(' · ')}</p>` : ''}`;
+      return;
+    }
+    if (action === 'download') {
+      const s = await api('POST', `/console/assets/${id}/download`);
+      out.innerHTML = `<p><a href="${esc(s.url)}">Download ${esc(s.fileName)}</a> <span class="muted">(edge, expires ${esc(time(s.expiresAt))})</span></p>`;
+      return;
+    }
+    if (action === 'delete' && !confirm('Delete this asset and all its files?')) return;
+    const result = await api(action === 'delete' ? 'DELETE' : 'POST', action === 'delete' ? `/console/assets/${id}` : `/console/assets/${id}/${action}`);
+    out.innerHTML = `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`;
+    refreshDetail();
+  } catch (e) {
+    out.innerHTML = `<p class="bad">${esc(e.message)}</p>`;
+  }
+}
+
+async function play(id) {
+  const out = $('#d-out');
+  const session = await api('POST', `/console/assets/${id}/playback`);
+  out.innerHTML = `<p class="muted" id="p-info">Playback session, token expires ${esc(time(session.expiresAt))}</p><video id="player" controls muted playsinline></video><div id="p-log" class="mono muted"></div>`;
+  const video = $('#player');
+  const plog = (m, cls = '') => { const d = document.createElement('div'); d.className = cls; d.textContent = m; $('#p-log')?.prepend(d); };
+  if (hls) hls.destroy();
+  if (window.Hls?.isSupported()) {
+    hls = new Hls();
+    hls.on(Hls.Events.MANIFEST_PARSED, (_e, d) => plog(`${d.levels.length} renditions: ${d.levels.map((l) => l.height + 'p').join(', ')}`));
+    hls.on(Hls.Events.LEVEL_SWITCHED, (_e, d) => plog(`playing ${hls.levels[d.level]?.height}p`));
+    hls.on(Hls.Events.ERROR, async (_e, d) => {
+      const code = d.response?.code;
+      plog(`${d.details}${code ? ` (${code})` : ''}${d.fatal ? ', fatal' : ''}`, d.fatal ? 'bad' : 'warn');
+      // The edge refuses an expired token: renew through "Main" and go on from here.
+      if (code === 403 && Date.now() - lastRenewal > 10_000) {
+        lastRenewal = Date.now();
+        const at = video.currentTime;
+        const fresh = await api('POST', `/console/assets/${id}/playback`);
+        plog(`403 from the edge: renewed the token, resuming at ${at.toFixed(1)} s`, 'ok');
+        hls.loadSource(fresh.url);
+        hls.once(Hls.Events.MANIFEST_PARSED, () => { video.currentTime = at; video.play(); });
+      }
+    });
+    hls.loadSource(session.url);
+    hls.attachMedia(video);
+    video.play().catch(() => undefined);
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = session.url;
+  } else {
+    plog('This browser plays neither hls.js nor native HLS', 'bad');
+  }
+}
+
+// ── Webhooks ──────────────────────────────────────────────────────────────
+async function refreshHooks() {
+  try {
+    const hooks = await api('GET', '/console/webhooks');
+    $('#hooks').innerHTML = hooks.length
+      ? hooks.slice(0, 60).map((h) => `<tr><td class="muted">${esc(time(h.at))}</td><td>${esc(h.eventType)}</td>
+          <td class="mono">${esc(h.assetId.slice(-10))}</td>
+          <td class="${h.verified ? 'ok' : 'bad'}">${h.verified ? 'verified' : 'REJECTED: ' + esc(h.reason)}</td></tr>`).join('')
+      : '<tr><td colspan="4" class="muted">none yet</td></tr>';
+  } catch { /* the status line shows it */ }
+}
+
+refreshStatus(); refreshAssets(); refreshHooks();
+setInterval(refreshStatus, 5000);
+setInterval(refreshAssets, 3000);
+setInterval(refreshHooks, 3000);
+setInterval(refreshDetail, 2000);
+</script>
+</body>
+</html>

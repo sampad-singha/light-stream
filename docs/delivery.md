@@ -107,10 +107,13 @@ shared vectors under Node as well.
    work there.
 4. Replace every `REPLACE_*` value in the environment's section of `wrangler.jsonc` (bucket,
    KV id, hostname, `ALLOWED_ORIGINS`). These aren't secrets; commit them.
-5. **Keys:** generate one (`openssl rand -base64 32`), pick a `kid` (e.g. `dk-2026-12`):
-   - `npx wrangler secret put DELIVERY_KEYS --env staging` and paste `{"dk-2026-12":"<secret>"}`
-   - Streaming: `DELIVERY_SIGNING_KEY_ID`, `DELIVERY_SIGNING_SECRET`, `DELIVERY_BASE_URL`
-   - Main: the same key id and secret, in its secret store
+5. **Keys** (staging: [cloudflare-staging-setup.md](cloudflare-staging-setup.md) §8–9):
+   - `npm run staging:secrets -- --only delivery` generates `DELIVERY_SIGNING_KEY_ID` and
+     `DELIVERY_SIGNING_SECRET` into the git-ignored `.env.staging`, printing neither
+   - `npm run staging:worker-secret` puts them into the Worker as `DELIVERY_KEYS`
+     (`{"<kid>":"<secret>"}`) through `wrangler secret put`'s stdin
+   - Streaming: those two and `DELIVERY_BASE_URL`; Main: the same key id and secret, in its
+     secret store
 6. **Streaming's deny list:** `EDGE_DENY_LIST=cloudflare-kv`, `CLOUDFLARE_ACCOUNT_ID`,
    `CLOUDFLARE_KV_NAMESPACE_ID`, and `CLOUDFLARE_KV_API_TOKEN` (a token with *Workers KV
    Storage: Edit*, nothing else).

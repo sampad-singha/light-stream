@@ -40,6 +40,10 @@ lerna-debug.log*
 
 # dotenv environment variable files
 .env
+# Real values for an environment (.env.staging, .env.production, …): never commit.
+.env.*
+!.env.example
+!.env.*.example
 .env.development.local
 .env.test.local
 .env.production.local

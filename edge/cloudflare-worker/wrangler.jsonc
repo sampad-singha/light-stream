@@ -2,8 +2,14 @@
 // Top level: local development and tests (wrangler dev, Vitest). Deploy with an environment:
 //   npx wrangler deploy --env staging | --env production
 // Bindings are not inherited by environments, so each lists its own. Replace every
-// REPLACE_* value before the first deploy (they are not secrets). The signing keys are a
-// secret: npx wrangler secret put DELIVERY_KEYS --env <env>  (JSON: {"kid":"secret",...}).
+// REPLACE_* value before the first deploy (they are not secrets; commit them). Staging:
+// docs/cloudflare-staging-setup.md §9, and `npm run check:staging` compares this section with
+// .env.staging.
+//
+// The signing keys are a SECRET, never in this file: DELIVERY_KEYS = {"<kid>":"<secret>",...}
+// (the current key and, during a rotation, the previous one). From the repository root:
+//   npm run staging:worker-secret        (reads .env.staging, pipes it to wrangler; nothing printed)
+// which runs: npx wrangler secret put DELIVERY_KEYS --env staging   (value on stdin)
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "streaming-edge",
@@ -24,10 +30,15 @@
   "env": {
     "staging": {
       "name": "streaming-edge-staging",
+      // The media hostname on a zone in this account, e.g. media-staging.example.com
+      // (= the host of Streaming's DELIVERY_BASE_URL). Never workers.dev: no Cache API there.
       "routes": [{ "pattern": "REPLACE_STAGING_MEDIA_HOST", "custom_domain": true }],
+      // = Streaming's STORAGE_OUTPUTS_BUCKET, e.g. streaming-outputs-staging (private).
       "r2_buckets": [{ "binding": "OUTPUTS", "bucket_name": "REPLACE_STAGING_OUTPUTS_BUCKET" }],
+      // = Streaming's CLOUDFLARE_KV_NAMESPACE_ID (npx wrangler kv namespace list).
       "kv_namespaces": [{ "binding": "DENY_LIST", "id": "REPLACE_STAGING_KV_NAMESPACE_ID" }],
       "vars": {
+        // The LMS front-end origins, comma-separated, e.g. https://lms-staging.example.com
         "ALLOWED_ORIGINS": "REPLACE_STAGING_LMS_ORIGINS",
         "BROWSER_MAX_AGE_SECONDS": "600",
         "CLOCK_SKEW_SECONDS": "60",

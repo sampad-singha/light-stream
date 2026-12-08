@@ -43,6 +43,8 @@ The service never creates buckets. For each environment:
    }]
    ```
 
+   That is the S3 format (AWS, the R2 dashboard). `wrangler r2 bucket cors set` wants
+   Cloudflare's own format instead: [cloudflare-staging-setup.md](cloudflare-staging-setup.md) §2.
    `ETag` doesn't need to be exposed: the service completes multipart uploads from the parts
    list it reads from storage, never from what the browser reports.
 3. **Give credentials only what they need.** On both buckets: object get, put, delete and list,

@@ -8,8 +8,8 @@
   "type": "module",
   "scripts": {
     "build": "nest build",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"edge/shared/**/*.ts\" \"edge/node-stub/**/*.ts\" \"ops/load/**/*.{ts,js}\"",
-    "lint": "oxlint --type-aware src/ test/ edge/shared/ edge/node-stub/ ops/load/run.ts",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"edge/shared/**/*.ts\" \"edge/node-stub/**/*.ts\" \"ops/load/**/*.{ts,js}\" \"tools/**/*.ts\"",
+    "lint": "oxlint --type-aware src/ test/ edge/shared/ edge/node-stub/ ops/load/run.ts scripts/staging/ tools/console/server.ts",
     "start:api": "nest start --entryFile main.api",
     "start:api:dev": "nest start --entryFile main.api --watch",
     "start:worker": "nest start --entryFile main.worker",
@@ -42,6 +42,10 @@
     "test:edge-live": "vitest run --config ./vitest.config.edge-live.ts",
     "edge:stub": "tsx edge/node-stub/main.ts",
     "load": "tsx ops/load/run.ts",
+    "staging:secrets": "tsx scripts/staging/generate-secrets.ts",
+    "staging:worker-secret": "tsx scripts/staging/put-worker-secret.ts",
+    "check:staging": "tsx scripts/staging/check-staging.ts",
+    "console": "tsx tools/console/server.ts",
     "postinstall": "prisma generate"
   },
   "dependencies": {

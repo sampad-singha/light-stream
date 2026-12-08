@@ -88,6 +88,16 @@ patterns and architecture decisions, not generic Node.js approaches.
 - `npm run test:e2e:r2`, `npm run test:edge-live` — the real R2 / Cloudflare release checks:
   opt-in, skipped without their E2E_* credentials, staging resources only, never in the
   default suites (docs/manual-checks.md, `release-gate.yml`)
+- Staging Cloudflare (docs/cloudflare-staging-setup.md): `npm run staging:secrets` generates the
+  delivery, webhook and service-token secrets into the git-ignored `.env.staging` (Main's private
+  key into `.keys/staging/`), `npm run staging:worker-secret` puts `DELIVERY_KEYS` into the Worker
+  through wrangler's stdin, `npm run check:staging` verifies every resource. Never print, paste or
+  commit a secret: `.env.*` files are git-ignored except `*.example`; ask the user to fill values
+  in the file, never in chat
+- `npm run console` — the manual test console (tools/console, docs/console.md) on
+  `http://localhost:4200`: plays Main (signs service tokens, receives and verifies webhooks) and
+  the front end (browser upload to R2, hls.js playback); runs the Node edge stub when
+  `DELIVERY_BASE_URL` is local. Bound to localhost only; never deployed
 - `npm run load -- <scenario>` — load tests on a local load stack, never production; the
   results go to docs/capacity.md (docs/load-testing.md)
 - Security on every PR (docs/security.md): `npm audit --audit-level=high`, gitleaks (allowlist
