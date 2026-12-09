@@ -98,6 +98,12 @@ patterns and architecture decisions, not generic Node.js approaches.
   `http://localhost:4200`: plays Main (signs service tokens, receives and verifies webhooks) and
   the front end (browser upload to R2, hls.js playback); runs the Node edge stub when
   `DELIVERY_BASE_URL` is local. Bound to localhost only; never deployed
+- Staging VM (docs/oracle-staging.md, Oracle free Arm VM, never production):
+  `npm run staging:push` uploads the code and `.env.staging` over SSH (stdin, never printed),
+  builds the images on the VM, runs the `migrate` image target, starts `docker-compose.staging.yml`
+  (api/worker in host network bound to 127.0.0.1; nothing public). `staging:tunnel` (SSH -L api,
+  -R webhooks) + `npm run console` test it; `staging:status|logs|stop|start`. One worker per
+  Cloudflare queue: stop the VM worker before `check:staging` or a local staging worker
 - `npm run load -- <scenario>` — load tests on a local load stack, never production; the
   results go to docs/capacity.md (docs/load-testing.md)
 - Security on every PR (docs/security.md): `npm audit --audit-level=high`, gitleaks (allowlist

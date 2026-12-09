@@ -1,0 +1,164 @@
+# Staging on one Linux VM (docs/oracle-staging.md): the api, the worker and the migrate step
+# from images built on the VM, with their own PostgreSQL and Redis. R2, the Cloudflare Queue,
+# KV and the edge Worker stay on Cloudflare. Never production: one VM, no backups.
+#
+# Nothing listens on a public interface. The api and the worker share the VM's network (host
+# mode) and bind 127.0.0.1 (HOST); PostgreSQL and Redis publish on 127.0.0.1 only. You reach
+# the api through an SSH tunnel (npm run staging:tunnel), Main later through a Cloudflare Tunnel.
+#
+# Deployed by `npm run staging:push` from your machine. Configuration lives outside the code:
+#   ~/light-stream-config/app.env      the service's variables (a copy of .env.staging)
+#   ~/light-stream-config/compose.env  the database and Redis passwords, generated on the VM
+# By hand, on the VM:
+#   cd ~/light-stream
+#   docker compose -f docker-compose.staging.yml --env-file ~/light-stream-config/compose.env ps
+name: light-stream-staging
+
+x-hardened: &hardened
+  # As in production (Dockerfile, docs/security.md): read-only root filesystem, no Linux
+  # capabilities, no privilege escalation, uid 1000. Only /tmp (and /work) are writable.
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  user: '1000:1000'
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+  network_mode: host
+  restart: unless-stopped
+  env_file:
+    - ${HOME}/light-stream-config/app.env
+
+# Set here, so they win over app.env (a copy of .env.staging, written for a laptop).
+x-vm-env: &vm-env
+  NODE_ENV: production
+  HOST: 127.0.0.1
+  DATABASE_URL: postgresql://streaming:${POSTGRES_PASSWORD:?run npm run staging:push}@127.0.0.1:5432/streaming_staging
+  REDIS_URL: redis://:${REDIS_PASSWORD:?run npm run staging:push}@127.0.0.1:6379/0
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: streaming
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run npm run staging:push}
+      POSTGRES_DB: streaming_staging
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U streaming -d streaming_staging']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # As in production (ADR 018): AOF fsynced every second, and no eviction (BullMQ needs it).
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--appendfsync',
+        'everysec',
+        '--maxmemory-policy',
+        'noeviction',
+        '--requirepass',
+        '${REDIS_PASSWORD:?run npm run staging:push}',
+      ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run npm run staging:push}
+    ports:
+      - '127.0.0.1:6379:6379'
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: `docker compose run --rm migrate`, before the api and the worker (never on boot).
+  migrate:
+    profiles: ['migrate']
+    image: light-stream-migrate:staging
+    build: { context: ., target: migrate }
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    network_mode: host
+    restart: 'no'
+    environment:
+      DATABASE_URL: postgresql://streaming:${POSTGRES_PASSWORD:?run npm run staging:push}@127.0.0.1:5432/streaming_staging
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    image: light-stream-api:staging
+    build: { context: ., target: api }
+    <<: *hardened
+    mem_limit: 1g
+    environment:
+      <<: *vm-env
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:' + (process.env.API_PORT || 3000) + '/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    image: light-stream-worker:staging
+    build: { context: ., target: worker }
+    <<: *hardened
+    # Room for PostgreSQL, Redis and the api on a 12 GB VM, whatever FFmpeg does.
+    mem_limit: 8g
+    environment:
+      <<: *vm-env
+      # The image's own paths, whatever a laptop's .env.staging says.
+      FFMPEG_PATH: /usr/local/bin/ffmpeg
+      FFPROBE_PATH: /usr/local/bin/ffprobe
+      WORKER_TEMP_DIR: /work
+    volumes:
+      - worker-work:/work
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:' + (process.env.WORKER_HEALTH_PORT || 3001) + '/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  # Later, for Main (docs/oracle-staging.md, "When Main's team is ready"): a Cloudflare Tunnel
+  # from a hostname on your domain to the api, with no port opened on the VM. Started only
+  # with the `tunnel` profile, after CLOUDFLARE_TUNNEL_TOKEN is added to compose.env.
+  cloudflared:
+    profiles: ['tunnel']
+    image: cloudflare/cloudflared:latest
+    command: ['tunnel', '--no-autoupdate', 'run']
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+
+volumes:
+  postgres-data:
+  redis-data:
+  worker-work:

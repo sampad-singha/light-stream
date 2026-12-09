@@ -304,6 +304,11 @@ private key from `.keys/staging/`; the browser never sees a token or a secret. W
 also runs the local edge on `127.0.0.1:8787`. Step by step, and what to look at:
 [console.md](console.md).
 
+### On a VM instead of the laptop
+
+[oracle-staging.md](oracle-staging.md): the same service on an Oracle Cloud free Arm VM
+(`npm run staging:push`), tested with the same console through an SSH tunnel.
+
 ### The pending manual checks, from the terminal
 
 Put these in a second file, `.env.e2e` (git-ignored), so the tests don't pick up the rest of your

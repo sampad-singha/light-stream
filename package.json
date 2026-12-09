@@ -45,6 +45,12 @@
     "staging:secrets": "tsx scripts/staging/generate-secrets.ts",
     "staging:worker-secret": "tsx scripts/staging/put-worker-secret.ts",
     "check:staging": "tsx scripts/staging/check-staging.ts",
+    "staging:push": "tsx scripts/staging/vm.ts push",
+    "staging:tunnel": "tsx scripts/staging/vm.ts tunnel",
+    "staging:status": "tsx scripts/staging/vm.ts status",
+    "staging:logs": "tsx scripts/staging/vm.ts logs",
+    "staging:stop": "tsx scripts/staging/vm.ts stop",
+    "staging:start": "tsx scripts/staging/vm.ts start",
     "console": "tsx tools/console/server.ts",
     "postinstall": "prisma generate"
   },

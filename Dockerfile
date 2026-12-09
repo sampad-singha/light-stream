@@ -7,8 +7,8 @@
 ARG NODE_IMAGE=node:24-bookworm-slim
 ARG FFMPEG_IMAGE=mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9
 
-# ── Build: dependencies, the Prisma client, compiled JavaScript ──────────────
-FROM ${NODE_IMAGE} AS build
+# ── Dependencies: every package, and the Prisma client ──────────────────────
+FROM ${NODE_IMAGE} AS deps
 WORKDIR /app
 # Only so `prisma generate` (postinstall) can load prisma7.config.ts. Nothing connects.
 ENV DATABASE_URL=postgresql://build:build@localhost:5432/build
@@ -16,6 +16,9 @@ ENV DATABASE_URL=postgresql://build:build@localhost:5432/build
 COPY package.json package-lock.json prisma7.config.ts ./
 COPY prisma ./prisma
 RUN npm ci
+
+# ── Build: compiled JavaScript, then production dependencies only ───────────
+FROM deps AS build
 COPY . .
 RUN npm run build \
  && npm prune --omit=dev
@@ -63,3 +66,13 @@ ENV FFMPEG_PATH=/usr/local/bin/ffmpeg \
     WORKER_TEMP_DIR=/work
 EXPOSE 3001
 CMD ["node", "dist/main.worker.js"]
+
+# ── migrate: `prisma migrate deploy`, run once per release, then exits ───────
+# Never on boot (CLAUDE.md): a separate one-shot step before the api and the worker start
+# (docker-compose.staging.yml). Needs the Prisma CLI, a dev dependency the runtime images drop.
+FROM deps AS migrate
+# DATABASE_URL comes from the environment at run time, never the build placeholder.
+ENV DATABASE_URL= \
+    CHECKPOINT_DISABLE=1
+USER 1000:1000
+CMD ["node", "node_modules/prisma/build/index.js", "migrate", "deploy"]

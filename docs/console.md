@@ -56,6 +56,10 @@ npm run console                                      # 3: the console → open h
 Stop a dev api or worker first: they use the same ports. After a code change, `npm run build`
 again and restart both.
 
+**With the service on the staging VM** ([oracle-staging.md](oracle-staging.md)), skip the
+api and worker lines: `npm run staging:tunnel` in one terminal, `npm run console` in another.
+The tunnel brings the VM's api to `127.0.0.1:3000` here and carries webhooks back to the console.
+
 ## What to check
 
 | On the page | Shows that |
