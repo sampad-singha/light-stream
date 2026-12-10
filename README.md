@@ -12,6 +12,8 @@
 
 The **Streaming Service** is the backend that handles every uploaded file: receiving it, checking it, converting videos into a streamable format, storing everything privately, and making delivery secure and cacheable. It is a separate service so that heavy media work never affects the main LMS.
 
+> **Integrating from Main?** Start with the [Main application integration guide](docs/main-app-integration.md) for authentication, every API route, uploads, webhooks, delivery and operational endpoints.
+
 ---
 
 ## 2. The system landscape
